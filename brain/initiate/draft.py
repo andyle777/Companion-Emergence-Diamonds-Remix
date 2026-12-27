@@ -18,6 +18,7 @@ from typing import Any
 from brain import prompt_strings
 from brain.health.json_io import append_text, read_json, write_json
 from brain.utils.file_lock import file_lock
+from brain.utils.llm_output import whole_text
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,9 @@ def compose_draft_fragment(
         + pseg[5]
     )
     try:
-        return provider.complete(prompt).strip()
+        # whole_text (#1008): a lone surrogate in the model's answer (half an
+        # emoji) would cost the whole fragment when it is written out.
+        return whole_text(provider.complete(prompt)).strip()
     except Exception as exc:
         logger.warning("draft composition failed, using template: %s", exc)
         fseg = _DRAFT_FRAGMENT_FALLBACK_SEGMENTS
