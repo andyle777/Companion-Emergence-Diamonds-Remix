@@ -103,6 +103,28 @@ def record_extraction_failure(persona_dir: Path, session_id: str, *, failing_end
     pass: those are not failures.
     """
     existing = read_backoff(persona_dir, session_id)
+    if existing is not None:
+        # #1013: a failure after the previous window has expired starts a NEW
+        # window. Anchoring forever on the first failure meant the backoff
+        # guard (which only skips inside the window) never re-engaged, so a
+        # wedged conversation was retried on every sweep, a minute apart.
+        # The re-anchor moves ONLY the anchor: the failure count is cumulative
+        # and keeps incrementing, because the poison threshold
+        # (extraction_failures_exhausted) reads the count — resetting it here
+        # meant a chunk that kept failing across a window boundary could
+        # never reach three failures and be set aside in poison/, which is
+        # the escalation this function's own docstring promises.
+        anchor = lenient_utc(existing.get("first_failure_at"))
+        now = datetime.now(UTC)
+        if anchor is not None and abs((now - anchor).total_seconds()) / 60.0 >= _BACKOFF_WINDOW_MINUTES:
+            write_backoff(
+                persona_dir,
+                session_id,
+                failures=existing["failures"] + 1,
+                first_failure_at=now.isoformat(),
+                failing_end_ts=failing_end_ts,
+            )
+            return
     if existing is None:
         write_backoff(
             persona_dir, session_id, failures=1, first_failure_at=datetime.now(UTC).isoformat(), failing_end_ts=failing_end_ts
@@ -239,7 +261,7 @@ def run_chunk_stages(
 
     for item in items:
         # DEDUPE
-        if is_duplicate(item.text, store=store, threshold=dedup_threshold):
+        if is_duplicate(item.text, store=store, threshold=dedup_threshold, session_id=session_id):
             report.deduped += 1
             continue
 
