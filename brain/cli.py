@@ -1725,7 +1725,9 @@ def _soul_candidates_handler(args: argparse.Namespace) -> int:
 
     candidates_path = persona_dir / "soul_candidates.jsonl"
     records = read_jsonl(candidates_path, recover=Recovery.RAISE)
-    pending = [r for r in records if r.get("status", "auto_pending") == "auto_pending"]
+    from brain.ingest.soul_queue import PENDING_STATUS, normalize_candidate_status
+
+    pending = [r for r in records if normalize_candidate_status(r.get("status")) == PENDING_STATUS]
 
     limit = getattr(args, "limit", None)
     if limit is not None:
@@ -1740,7 +1742,7 @@ def _soul_candidates_handler(args: argparse.Namespace) -> int:
         text_preview = str(c.get("text", ""))[:80].replace("\n", " ")
         queued = str(c.get("queued_at", "?"))[:19].replace("T", " ")
         label = c.get("label", "?")
-        print(f"\n  {c.get('id', '?')[:8]}…  [{label}]  queued={queued}")
+        print(f"\n  {str(c.get('memory_id', '?'))[:8]}…  [{label}]  queued={queued}")
         print(f"    {text_preview}")
     return 0
 
