@@ -100,9 +100,13 @@ def _unsettled(tmp):
 # --- promote ------------------------------------------------------------------------------------------------------------
 
 
-def test_a_promoted_row_without_feelings_is_tagged_after_its_embedding_and_its_edge(persona, emotion_engine_stub, monkeypatch):
+def test_a_continuation_target_without_feelings_is_tagged_after_its_reembedding(persona, emotion_engine_stub, monkeypatch):
+    # #723 supersedes the old promoted-row pin: a continuation no longer
+    # creates a candidate row (with its own embedding and weight-5 edge) — it
+    # folds into the TARGET row in place, and the target is the row that gets
+    # the feelingless-tagging step, after the update re-embeds it.
     _tmp, store, _heb, _queue = persona
-    existing = _mem("Bob's first cup of tea", emotions={"joy": 1.0})
+    existing = _mem("Bob's first cup of tea")  # no feelings: the fold leaves the target feelingless
     store.create(existing, fold=False)
     order: list[str] = []
     real_embed = MemoryStore.write_embedding
@@ -115,9 +119,10 @@ def test_a_promoted_row_without_feelings_is_tagged_after_its_embedding_and_its_e
     res = _gate(persona, cand, Decision("continuation", target_id=existing.id), tagger)
 
     assert res.continuations == 1 and res.failed == 0
-    assert order == ["embedding", "edge", "tag"]
-    assert [m.id for m in tagger.seen] == [cand.id]
-    assert _emotions(store, cand.id) == {"joy": 6.0}
+    assert order == ["embedding", "tag"]  # re-embedded by the in-place update, then tagged; no edge is written
+    assert [m.id for m in tagger.seen] == [existing.id]
+    assert _emotions(store, existing.id) == {"joy": 6.0}
+    assert store.get(cand.id, bump=False) is None  # the candidate never became a row
     assert [c[0] for c in emotion_engine_stub.recorded_calls if c[0] == "on_emotions_assigned"] == ["on_emotions_assigned"]
 
 
