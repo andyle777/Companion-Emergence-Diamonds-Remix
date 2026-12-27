@@ -498,10 +498,41 @@ def _provider_kind(persona_dir: Path) -> str:
     transient error), so a read error propagates. No file means the default kind. The persona file no longer holds a
     model: the model comes from the job's setting in tunables.toml.
     """
-    from brain.persona_config import DEFAULT_PROVIDER, PersonaConfig
+    from brain.persona_config import DEFAULT_PROVIDER, KNOWN_PROVIDERS, PersonaConfig
 
     cfg = Path(persona_dir) / "persona_config.json"
-    return PersonaConfig.load(cfg).provider if cfg.exists() else DEFAULT_PROVIDER
+    if not cfg.exists():
+        return DEFAULT_PROVIDER
+    parsed, anomaly = PersonaConfig.load_with_anomaly(cfg)
+    if anomaly is not None and anomaly.action == "reset_to_default":
+        # #890: the settings file was damaged and NO backup could restore it,
+        # so load_with_anomaly reset it to defaults — whose provider is
+        # claude-cli. Returning that would silently send a local-model
+        # persona's conversations to Claude. Fail loud instead: the kind is
+        # unknown, and the caller must surface "provider setting lost".
+        raise RuntimeError(
+            f"persona_config.json at {cfg} was unreadable and reset to defaults; "
+            "the provider setting is lost — refusing to guess the provider kind"
+        )
+    # _parse_data silently maps a present-but-unknown provider value to the
+    # default (#890's second half). Check the healed file's raw value so a
+    # lost/unknown provider surfaces here instead of defaulting to Claude.
+    try:
+        from brain.health.json_io import Recovery, read_json
+
+        raw = read_json(cfg, recover=Recovery.RAISE)
+    except Exception:  # noqa: BLE001 — an unreadable post-heal file is also a lost setting
+        raise RuntimeError(
+            f"persona_config.json at {cfg} could not be re-read; refusing to guess the provider kind"
+        ) from None
+    if isinstance(raw, dict) and "provider" in raw:
+        provider_raw = raw["provider"]
+        if not isinstance(provider_raw, str) or provider_raw not in KNOWN_PROVIDERS:
+            raise RuntimeError(
+                f"persona_config.json at {cfg} holds an unknown provider {provider_raw!r}; "
+                "refusing to fall back to the default provider kind"
+            )
+    return parsed.provider
 
 
 def build_tier_provider(persona_dir: Path, tier: str) -> Any:
