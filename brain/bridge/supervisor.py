@@ -85,6 +85,12 @@ from brain.emotion import engine as emotion_engine
 from brain.engines import interest_sweep, research_recovery
 from brain.felt_time import FeltTime, TickContext
 from brain.felt_time.lived_age import IntensityDrivers
+from brain.forgetting import (
+    forgetting_pass_completed_within as _forgetting_pass_completed_within,
+)
+from brain.forgetting import (
+    record_forgetting_pass_completion as _record_forgetting_pass_completion,
+)
 from brain.forgetting import run_pass as forgetting_run_pass
 from brain.health.jsonl_nul_repair import (
     run_jsonl_nul_repair as _jsonl_nul_repair_run,
@@ -1372,6 +1378,35 @@ def _build_gated_jobs(
         )
     )
 
+    # 4g. attunement backfill — #931: the startup one-shot above is no longer
+    # the only invocation. A backfill that yields to active chat (or loses
+    # the background slot) keeps its cursor and is due again at the next
+    # idle pass, instead of waiting for the next bridge restart. No slot is
+    # taken here: run_backfill takes the background slot per window itself
+    # (the slot is not re-entrant) and yields on its own when the user is
+    # actively chatting.
+    def _attunement_backfill_run() -> JobOutcome:
+        try:
+            if _attunement_should_run_backfill(persona_dir):
+                _attunement_run_backfill(persona_dir)
+            elif _attunement_should_run_supplementary_backfill(persona_dir):
+                _attunement_run_supplementary_backfill(persona_dir)
+            else:
+                return JobOutcome.SKIPPED
+        except Exception:
+            logger.exception("supervisor attunement backfill job raised")
+            return JobOutcome.SKIPPED
+        return JobOutcome.COMPLETED
+
+    jobs.append(
+        GatedJob(
+            "attunement_backfill",
+            run=_attunement_backfill_run,
+            has_work=lambda: _attunement_should_run_backfill(persona_dir)
+            or _attunement_should_run_supplementary_backfill(persona_dir),
+        )
+    )
+
     # 5. maintenance — forgetting + narrative (+ the two cheap sweeps).
     if maintenance_interval_s is not None:
 
@@ -1379,25 +1414,39 @@ def _build_gated_jobs(
             with cli_throttle.background_slot() as slot:
                 if not slot:
                     return JobOutcome.SKIPPED
-                forgetting_progress: dict[str, bool] = {}
-                try:
-                    forgetting_run_pass(
-                        persona_dir,
-                        event_bus=event_bus,
-                        intensity_drivers=intensity_drivers(),
-                        should_pause=_between_items,
-                        progress_out=forgetting_progress,
-                    )
-                except Exception:
-                    logger.exception("supervisor forgetting pass raised")
-                if forgetting_progress.get("paused"):
-                    # INC-10 (C8): forgetting stopped between memories for
-                    # chat — its own cursor (job_progress) already saved the
-                    # resume point; skip narrative/the sweeps this pass so
-                    # the whole maintenance job reports PAUSED (no cadence
-                    # advance, S36) rather than silently completing them out
-                    # of order relative to a still-mid-pass forgetting.
-                    return JobOutcome.PAUSED
+                # #885: a forgetting pass that already completed within this
+                # maintenance interval is not run again. A stop that landed
+                # after forgetting (below) reports PAUSED, so the cadence
+                # re-runs this whole job minutes later — re-running forgetting
+                # then would count a second consecutive-low pass toward
+                # deleting a memory that is meant to need its passes one
+                # maintenance interval apart.
+                if not _forgetting_pass_completed_within(
+                    persona_dir, interval_s=maintenance_interval_s
+                ):
+                    forgetting_progress: dict[str, bool] = {}
+                    forgetting_raised = False
+                    try:
+                        forgetting_run_pass(
+                            persona_dir,
+                            event_bus=event_bus,
+                            intensity_drivers=intensity_drivers(),
+                            should_pause=_between_items,
+                            progress_out=forgetting_progress,
+                        )
+                    except Exception:
+                        forgetting_raised = True
+                        logger.exception("supervisor forgetting pass raised")
+                    if forgetting_progress.get("paused"):
+                        # INC-10 (C8): forgetting stopped between memories for
+                        # chat — its own cursor (job_progress) already saved the
+                        # resume point; skip narrative/the sweeps this pass so
+                        # the whole maintenance job reports PAUSED (no cadence
+                        # advance, S36) rather than silently completing them out
+                        # of order relative to a still-mid-pass forgetting.
+                        return JobOutcome.PAUSED
+                    if not forgetting_raised:
+                        _record_forgetting_pass_completion(persona_dir)
                 if should_stop is not None and should_stop():
                     # #456 (D2): forgetting finished its last item with a stop requested: the narrative pass
                     # (model calls) does not start; PAUSED keeps the maintenance cadence as it is.
