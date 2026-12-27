@@ -22,7 +22,7 @@ from brain.attunement.schemas import (
     LearnedPattern,
     PatternCandidate,
 )
-from brain.attunement.store import BufferTurn
+from brain.attunement.store import BufferTurn, tidy_canonical_key
 from brain.health.json_io import append_jsonl
 from brain.health.parse_failures import record_parse_failure
 from brain.utils.llm_output import loads_json_object_ex
@@ -171,6 +171,13 @@ def _parse_output(raw: str, source_turn_id: str, persona_dir: Path | None = None
                 Evidence(quote=str(e.get("quote", "")), turn_id=str(e.get("turn_id", "")))
                 for e in raw_cand.get("evidence", [])
             ]
+            # #854: the gate on the model's key, as feeling names are gated in
+            # brain/emotion/vocabulary.py — a key that is empty once tidied is
+            # refused here. The key itself is stored as returned; the store
+            # canonicalises identity when matching patterns (store.py).
+            if not tidy_canonical_key(str(raw_cand.get("canonical_key", ""))):
+                rejections.append("invalid candidate: canonical_key empty once tidied")
+                continue
             candidates.append(
                 PatternCandidate(
                     category=str(raw_cand.get("category", "")),
