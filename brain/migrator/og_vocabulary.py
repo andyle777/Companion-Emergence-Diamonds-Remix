@@ -20,6 +20,11 @@ from typing import Any
 
 from brain.emotion._canonical_personal_emotions import _CANONICAL
 
+#: The placeholder description written for emotions with no canonical entry.
+#: Other modules (vocab repair) match on this constant, never on the literal,
+#: so the two placeholder dialects cannot drift apart (#868).
+MIGRATED_PLACEHOLDER_DESCRIPTION = "(migrated from OG; edit to refine)"
+
 
 def extract_persona_vocabulary(
     memories: Iterable[dict],
@@ -59,7 +64,7 @@ def extract_persona_vocabulary(
             out.append(
                 {
                     "name": name,
-                    "description": "(migrated from OG; edit to refine)",
+                    "description": MIGRATED_PLACEHOLDER_DESCRIPTION,
                     "category": "persona_extension",
                     "decay_half_life_days": 14.0,
                     "intensity_clamp": 10.0,
