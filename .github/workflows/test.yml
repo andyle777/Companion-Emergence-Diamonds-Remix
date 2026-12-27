@@ -93,8 +93,8 @@ jobs:
       # globbing switched off, and every word is passed to pytest as one quoted argument.
       # WORKERS other than 1 runs pytest-xdist: `--dist loadgroup` keeps each xdist_group
       # mark's tests on one worker (the tests sharing a real resource), and `-p no:tdd-guard`
-      # stops the tdd-guard plugin, which every worker would otherwise load and make write
-      # the same status file. The push and pull_request run above uses `-n auto` too; this step
+      # stops the tdd-guard plugin, which every worker would otherwise load and make write the
+      # same status file. The push and pull_request run above uses `-n auto` too; this step
       # defaults to 1 (serial) so a single failing test can be reproduced faithfully. `shell: bash`
       # so the same script runs on all three OSes (Windows would otherwise use pwsh).
       - name: Run pytest (selected tests)
