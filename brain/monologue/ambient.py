@@ -67,14 +67,30 @@ def build_interior_continuity_block(
         )
         live = False
     texts = [" ".join(m.content.split()) for m in traces]  # collapse whitespace
-    if live:
-        lines = [f"· {t}" for t in texts]  # newest first
-        body = (_HEADER_LIVE + "\n" + lines[0])[:char_cap]
+    # #85: BOTH branches accumulate whole notes under the cap (the non-live
+    # branch used to hard-slice the joined block at char_cap, cutting the
+    # last note mid-word and dropping its tail). A single note that alone
+    # overflows is cut at a word boundary, never mid-word.
+    header = _HEADER_LIVE if live else _HEADER
+    lines = [f"· {t}" for t in texts]  # newest first
+    first = header + "\n" + lines[0]
+    if len(first) > char_cap:
+        avail = char_cap - len(header) - len("\n· ")
+        body = header + "\n· " + _cut_at_word(texts[0], max(avail, 0))
+    else:
+        body = first
         for line in lines[1:]:
             candidate = body + "\n" + line
             if len(candidate) > char_cap:
                 break
             body = candidate
-    else:
-        body = "\n".join([_HEADER] + [f"· {t}" for t in texts])[:char_cap]
     return body + "\n" + _FOOTER_TEMPLATE.format(user_name=user_name)
+
+
+def _cut_at_word(text: str, max_chars: int) -> str:
+    """Cut ``text`` to at most ``max_chars`` ending on a word boundary."""
+    if len(text) <= max_chars:
+        return text
+    window = text[:max_chars]
+    space = window.rfind(" ")
+    return window[:space] if space > 0 else window
