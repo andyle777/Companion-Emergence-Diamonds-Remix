@@ -42,6 +42,7 @@ from brain.ingest.buffer import (
     rewrite_session_atomic,
     turn_identity,
 )
+from brain.initiate.part_of_day import part_of_day
 from brain.utils.time import to_local
 
 logger = logging.getLogger(__name__)
@@ -283,13 +284,9 @@ def _iso_seconds(dt: datetime) -> str:
 
 
 def _part_of_day(hour: int) -> str:
-    if hour < 6:
-        return "night"
-    if hour < 12:
-        return "morning"
-    if hour < 18:
-        return "afternoon"
-    return "evening"
+    # The shared vocabulary (#519): brain.initiate.part_of_day owns the boundaries,
+    # so a coarse stamp and D-reflection never name the same hour differently.
+    return part_of_day(hour)
 
 
 def _coarse_stamp(raw: object) -> str | None:
