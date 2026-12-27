@@ -50,7 +50,7 @@ def _recent_stamps(path: Path, field: str, since: datetime) -> list[datetime]:
     while True:
         stamps: list[datetime] = []
         boundary = False
-        rows = read_jsonl_tail(path, n)
+        rows = read_jsonl_tail(path, n, on_unloadable="skip")
         for row in rows:
             try:
                 stamp = parse_iso_utc(row[field])
@@ -69,6 +69,15 @@ def _recent_stamps(path: Path, field: str, since: datetime) -> list[datetime]:
         n *= 2
 
 
+def _anomaly_timestamp(a: dict) -> datetime | None:
+    """The anomaly's own timestamp, or None when it carries none that parses
+    (such a row cannot be shown to predate an acknowledgement, so it counts)."""
+    try:
+        return parse_iso_utc(a["timestamp"])
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
     """Walk recent audit log; return alarms not yet acknowledged."""
     audit_path = persona_dir / "heartbeats.log.jsonl"
@@ -76,10 +85,9 @@ def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
 
     # First pass: collect all anomalies + acknowledgments in window.
     anomalies: list[dict] = []
-    acknowledged_files: set[str] = set()
     acknowledged_at: dict[str, datetime] = {}  # file name -> the latest acknowledgement in the window
 
-    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE):
+    for entry in iter_jsonl(audit_path, recover=Recovery.RAISE, on_unloadable="skip"):
         try:
             ts = parse_iso_utc(entry["timestamp"])
         except (KeyError, ValueError, TypeError):
@@ -91,7 +99,6 @@ def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
         if isinstance(ack, list):
             for f in ack:
                 if isinstance(f, str):
-                    acknowledged_files.add(f)
                     acknowledged_at[f] = max(ts, acknowledged_at.get(f, ts))
 
         for a in entry.get("anomalies") or []:
@@ -108,7 +115,13 @@ def compute_pending_alarms(persona_dir: Path) -> list[AlarmEntry]:
 
     alarms: list[AlarmEntry] = []
     for f, anoms in by_file.items():
-        if f in acknowledged_files:
+        # #884: an acknowledgement covers the anomalies up to it, not the file
+        # for the whole window — count only what came after it, the same rule
+        # the kept-aside checks below already use. The old blanket skip meant
+        # a file damaged again a day after acknowledgement raised no alarm.
+        ack_at = acknowledged_at.get(f, cutoff)
+        anoms = [a for a in anoms if (ts := _anomaly_timestamp(a)) is None or ts > ack_at]
+        if not anoms:
             continue
 
         is_alarm = False
