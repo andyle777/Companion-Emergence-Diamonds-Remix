@@ -267,7 +267,11 @@ def parse_decision(raw: str, candidate_id: str) -> Decision:
 def _load_soul_candidates(persona_dir: Path) -> list[dict]:
     """Read soul_candidates.jsonl, skipping corrupt lines."""
     # RAISE: _save_soul_candidates rewrites the file from this read, so a failed read must not look like a short file.
-    return read_jsonl(persona_dir / "soul_candidates.jsonl", recover=Recovery.RAISE)
+    # Legacy "pending" statuses are normalised on load (#516), so already-migrated rows are
+    # reviewable — and the next save writes the normalised status back.
+    from brain.ingest.soul_queue import normalize_candidate_row
+
+    return [normalize_candidate_row(r) for r in read_jsonl(persona_dir / "soul_candidates.jsonl", recover=Recovery.RAISE)]
 
 
 def _save_soul_candidates(persona_dir: Path, records: list[dict]) -> None:
