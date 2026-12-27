@@ -95,6 +95,7 @@ GATED_JOB_ORDER: tuple[str, ...] = (
     "cost_series_flush",
     "recall_diagnostics_flush",
     "extraction_backfill",
+    "attunement_backfill",
     "maintenance",
     "interest_sweep",
     "self_model_articulation",
