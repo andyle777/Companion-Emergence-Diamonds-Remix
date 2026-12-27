@@ -29,10 +29,15 @@ from brain.migrator.og_soul_candidates import migrate_soul_candidates
 from brain.migrator.og_vocabulary import extract_persona_vocabulary
 from brain.migrator.report import MigrationReport, format_report, write_source_manifest
 from brain.migrator.transform import SkippedMemory, transform_memory
-from brain.paths import get_persona_dir
+from brain.paths import get_home, get_persona_dir
 from brain.utils.atomic_write import save_with_backup_text
 
 _MIGRATOR_MARKER_FILES = frozenset({"migration-report.md", "source-manifest.json", "memories.db"})
+
+# #491: an unreadable (empty/malformed) migrate lock may only be reaped once it
+# is also this old — the same staleness backstop the compaction lock uses
+# (brain.ingest.buffer.acquire_compaction_lock's stale_s default).
+_MIGRATE_LOCK_STALE_S = 600.0
 
 
 def _migrate_lock_path(target: Path) -> Path:
@@ -60,23 +65,57 @@ def _acquire_migrate_lock(lock_path: Path) -> int:
     except FileExistsError:
         existing_pid: int | None = None
         existing_token: str | None = None
+        decided_text: str | None = None
+        decided_sig: tuple[int, int, int] | None = None
         try:
-            lines = lock_path.read_text(encoding="utf-8").splitlines()
+            decided_text = lock_path.read_text(encoding="utf-8")
+            lines = decided_text.splitlines()
             existing_pid = int(lines[0].strip())
             existing_token = lines[2].strip() if len(lines) > 2 else None  # #472: holder identity (newer format)
         except (OSError, ValueError, IndexError):
             existing_pid = None
-        if existing_pid is None or not process_identity.holder_alive(existing_pid, existing_token):
-            # Stale or unreadable — take over.
+        try:
+            decided_stat = lock_path.stat()
+            decided_sig = (decided_stat.st_ino, decided_stat.st_mtime_ns, decided_stat.st_size)
+        except OSError:
+            decided_sig = None
+        if existing_pid is None:
+            # #491: an empty/malformed payload is what a JUST-CREATED lock looks
+            # like between its O_EXCL create and its payload write — taking it
+            # over on sight unlinks a live holder. Only an unreadable lock that
+            # is also stale by mtime (a creator that died mid-create) is reapable.
             try:
-                lock_path.unlink()
-            except FileNotFoundError:
-                pass
+                stale = time.time() - lock_path.stat().st_mtime > _MIGRATE_LOCK_STALE_S
+            except OSError:
+                stale = False
+            if not stale:
+                raise RuntimeError(
+                    f"another migrate is in progress: {lock_path} was just created and its holder "
+                    f"has not finished writing it. If you're sure no other migrate is running, remove the lockfile."
+                ) from None
+        elif process_identity.holder_alive(existing_pid, existing_token):
+            raise RuntimeError(
+                f"another migrate is in progress: pid={existing_pid} holds {lock_path}. "
+                f"If you're sure no other migrate is running, remove the lockfile."
+            ) from None
+        # Stale — take over, but only the lock the decision was made on.
+        # #491: re-verify the signature and contents before unlinking; another
+        # contender may have reaped it first and installed a fresh live lock,
+        # and unlinking that one would leave two holders. A changed lock is
+        # re-evaluated from the top instead.
+        try:
+            now_stat = lock_path.stat()
+            now_sig = (now_stat.st_ino, now_stat.st_mtime_ns, now_stat.st_size)
+            now_text = lock_path.read_text(encoding="utf-8")
+        except OSError:
             return _acquire_migrate_lock(lock_path)
-        raise RuntimeError(
-            f"another migrate is in progress: pid={existing_pid} holds {lock_path}. "
-            f"If you're sure no other migrate is running, remove the lockfile."
-        ) from None
+        if decided_sig is not None and (now_sig != decided_sig or now_text != decided_text):
+            return _acquire_migrate_lock(lock_path)
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+        return _acquire_migrate_lock(lock_path)
     # Line 1 stays the bare pid (older readers parse only it); line 3 is this process's identity token (#472).
     payload = f"{os.getpid()}\n{datetime.now(UTC).isoformat()}\n{process_identity.own_token() or ''}\n"
     os.write(fd, payload.encode("utf-8"))
@@ -146,6 +185,14 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     # Determine the write directory.
     if args.output_dir is not None:
         work_dir = args.output_dir
+        # #896: --output must never delete a persona folder. Refuse a target
+        # inside the personas folder (that is what --install-as is for) and a
+        # target a running bridge holds, BEFORE anything is deleted; and
+        # read/validate the input before the clobber, so a bad source cannot
+        # destroy the target and then fail.
+        _refuse_persona_dir_as_output(work_dir)
+        _refuse_output_if_in_use(work_dir)
+        reader.read_memories()
         _ensure_clobber_safe(work_dir, args.force, kind="output directory")
         work_dir.mkdir(parents=True, exist_ok=True)
         finalise_target: Path | None = None
@@ -453,6 +500,40 @@ def _run_migrate_locked(args: MigrateArgs, reader: OGReader) -> MigrationReport:
     return report
 
 
+def _refuse_persona_dir_as_output(path: Path) -> None:
+    """#896: refuse a --output target inside the personas folder.
+
+    Every persona folder carries memories.db, which is a migrator marker
+    file, so the old clobber check treated a live Kindled's folder as a
+    prior migration target and --force deleted all of it. Persona folders
+    are replaced through --install-as (which backs the old folder up and
+    refuses while it is running), never through --output.
+    """
+    personas_root = (get_home() / "personas").resolve()
+    resolved = path.resolve()
+    if resolved == personas_root or personas_root in resolved.parents:
+        raise FileExistsError(
+            f"Output directory {path} is inside the personas folder {personas_root}. "
+            "Refusing to write (or, with --force, delete) a persona folder via --output. "
+            "Use --install-as <persona-name> to replace a persona, or choose an "
+            "output directory outside the personas folder."
+        )
+
+
+def _refuse_output_if_in_use(work_dir: Path) -> None:
+    """#896: refuse a --output target whose start lock a live bridge holds.
+
+    Only checked when the lockfile already exists: taking the lock to probe
+    would CREATE `bridge.json.lock` in a fresh output dir, making it
+    non-empty for the clobber check that follows. A running bridge always
+    holds its lockfile, so an absent lockfile means nothing to refuse.
+    """
+    from brain.bridge.daemon import LOCKFILE
+
+    if (work_dir / LOCKFILE).is_file():
+        refuse_if_in_use(work_dir)
+
+
 def _ensure_clobber_safe(path: Path, force: bool, kind: str) -> None:
     """Refuse to clobber a non-empty dir without --force, and even with --force
     refuse to clobber a directory that doesn't look like a prior migration
@@ -587,7 +668,10 @@ def build_parser(subparsers: argparse._SubParsersAction | None = None) -> argpar
     p.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite non-empty output dir / existing persona (with backup).",
+        help=(
+            "Overwrite a non-empty output dir (its contents are deleted, no backup) "
+            "or an existing persona via --install-as (the old persona is backed up)."
+        ),
     )
     p.add_argument(
         "--force-preflight",
