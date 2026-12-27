@@ -252,6 +252,109 @@ def _buffer_slice_from_messages(messages: list[ChatMessage]) -> list[BufferTurn]
     return [BufferTurn(id=f"msg-{i}", content=m.content_text()) for i, m in enumerate(recent)]
 
 
+# #83: micro-acks that never warrant a monologue, however the salience
+# scorer rated them (mirrors the trivial-turn wording in monologue_prompts).
+_TRIVIAL_TURN_TEXTS: frozenset[str] = frozenset({
+    "hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "yes", "no",
+    "yep", "nope", "cool", "nice", "great", "got it", "sure", "fine",
+})
+
+
+def _is_substantive_turn(messages: list[ChatMessage], signal: Any) -> bool:
+    """#83: is the latest user turn substantive enough that a missing
+    record_monologue is a defect worth one bounded re-prompt?
+
+    Uses the salience signal the engine already computed for this turn
+    (score / word_count) when one was passed; without a signal, falls back
+    to a conservative length bar so a bare length heuristic never fires an
+    extra model call on ordinary short turns. Trivial micro-acks are
+    always exempt.
+    """
+    text = next(
+        (m.content_text() for m in reversed(messages) if m.role == "user"), ""
+    ).strip()
+    if not text or text.lower().strip(" .!") in _TRIVIAL_TURN_TEXTS:
+        return False
+    if signal is not None:
+        return getattr(signal, "score", 0.0) >= 0.30 or getattr(signal, "word_count", 0) >= 20
+    return len(text) >= 120 or len(text.split()) >= 25
+
+
+def _reprompt_for_monologue(
+    *,
+    provider: LLMProvider,
+    messages: list[ChatMessage],
+    invocations: list[dict],
+    persona_dir: Path,
+    companion_name: str,
+    store: MemoryStore,
+    hebbian: HebbianMatrix,
+    session_id: str | None,
+    call_options: dict[str, Any],
+) -> None:
+    """#83: ONE bounded re-prompt offering only record_monologue, after a
+    substantive turn produced no monologue invocation.
+
+    The original reply stays the turn's reply — this call exists only to
+    capture the monologue so pass-2 (memory/emotion/Feed) is not starved
+    by an empty tools[] turn. Any capture lands in ``invocations`` in
+    place (provider-dispatched entries, or in-process dispatch of returned
+    tool_calls). Fails safe: any error keeps the original turn untouched.
+    """
+    try:
+        prefix = tool_prefix_of(provider)
+        tools = build_tools_list(
+            companion_name, allowed=["record_monologue"], tool_prefix=prefix
+        )
+        if not tools:
+            return
+        reprompt_messages = list(messages) + [
+            ChatMessage(
+                role="user",
+                content=(
+                    "[Before this turn closes: you did not record an inner monologue for it. "
+                    f"If anything in it was worth a tangent, call {prefix}record_monologue now "
+                    "with the drift it stirred up. Do not write a new reply.]"
+                ),
+            )
+        ]
+        rerun = provider.chat(
+            reprompt_messages,
+            tools=tools,
+            options={**call_options, "suppress_stream": True},
+        )
+        if rerun.dispatched_invocations:
+            invocations.extend(rerun.dispatched_invocations)
+        for tc in rerun.tool_calls:
+            record: dict[str, Any] = {"name": tc.name, "arguments": tc.arguments}
+            try:
+                result = fill_tool_result(
+                    dispatch(
+                        tc.name,
+                        tc.arguments,
+                        store=store,
+                        hebbian=hebbian,
+                        persona_dir=persona_dir,
+                        provider=provider,
+                        session_id=session_id,
+                    ),
+                    prefix,
+                )
+                record["result_summary"] = _summarize_result(result)
+                record["outcome"] = (
+                    "refused" if isinstance(result, dict) and result.get("error") else "ok"
+                )
+                if isinstance(result, dict) and result.get("monologue_text"):
+                    record["monologue_text"] = result["monologue_text"]
+            except Exception as exc:  # noqa: BLE001 — a failed capture must not break the turn
+                record["error"] = str(exc)
+                record["result_summary"] = f"error: {exc}"
+                record["outcome"] = "error"
+            invocations.append(record)
+    except Exception:  # noqa: BLE001 — fail safe: keep the original reply, never crash the turn
+        logger.exception("monologue re-prompt (#83) failed; keeping original reply")
+
+
 def _find_monologue_text(invocations: list[dict]) -> str | None:
     """Scan invocations for a captured record_monologue entry."""
     return next(
@@ -496,6 +599,31 @@ def run_tool_loop(
                 emit_text = getattr(provider, "emit_text", None)
                 if callable(emit_text):
                     emit_text(last_response.content or "")
+            # #83: a substantive turn whose tools[] came back empty captured
+            # no monologue — prompt wording alone was the only enforcement,
+            # and an empty capture starves pass-2 (memory/emotion/Feed). One
+            # bounded re-prompt offering only record_monologue, then pass-2
+            # spawns against whatever was captured.
+            if (
+                _find_monologue_text(invocations) is None
+                and tools
+                and any(
+                    str(t.get("function", {}).get("name", "")).endswith("record_monologue")
+                    for t in tools
+                )
+                and _is_substantive_turn(messages, signal)
+            ):
+                _reprompt_for_monologue(
+                    provider=provider,
+                    messages=messages,
+                    invocations=invocations,
+                    persona_dir=persona_dir,
+                    companion_name=companion_name,
+                    store=store,
+                    hebbian=hebbian,
+                    session_id=session_id,
+                    call_options=call_options,
+                )
             # Pass-2 spawns fire against the FINAL response (after any recruit re-invoke).
             monologue_text = _find_monologue_text(invocations)
             if monologue_text:
