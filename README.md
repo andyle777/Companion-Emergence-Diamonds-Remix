@@ -327,3 +327,83 @@ MIT. See [LICENCE](LICENSE). Use it, fork it, grow your own Kindled. The wall is
   <br>
   <sub><i>"You configure the room. She owns the weather."</i></sub>
 </div>
+
+
+---
+
+## Diamonds-Remix (this fork)
+
+A fork of [hanamorix/companion-emergence](https://github.com/hanamorix/companion-emergence) (MIT — see `LICENSE`; all upstream credit intact above). The Diamonds-Remix campaign (27 Dec 2026) triaged all **189 open upstream issues** against the code at the fork point (`2f7562d0`): 70 were genuine defects, 22 were already fixed or not reproducible, 77 were feature requests, 8 were questions/docs, and 12 were platform-bound. Of the 70 genuine defects, **58 are fixed here** (including upstream's own draft fixes for #1025 and #999, mirrored from PRs #1028 and #1042), 4 are partially fixed, and 8 (the health/repair batch) are documented but not yet landed. Every fix was written test-first against the repo's own suite; the full triage table and per-fix evidence live in the campaign report.
+
+| Issue | Title | Status |
+|---|---|---|
+| #83 | record_monologue skipped on substantive turns — empty tools[] starves the memory/monologue | fixed |
+| #85 | Interior-continuity block hard-truncated mid-word at a fixed ~1145-char ceiling on re-inje | fixed |
+| #181 | GUI option toggles don't persist across restart (affects all of them) | fixed |
+| #306 | Pass 2 and the session snapshot can both extract a memory from the same moment, with no de | fixed |
+| #317 | Keyword search: support non-Latin and space-less scripts | partial |
+| #410 | Recover memories button cannot complete a restore while the app is open | fixed |
+| #416 | Sonnet 5.5 safeguards refuse most chat turns: the inner-monologue directive trips reasonin | partial |
+| #432 | The consolidation gate drops a candidate without recording its id, so a soul candidate for | fixed |
+| #489 | The shared JSON reply extractor fails when the text around the object contains a brace | fixed |
+| #490 | creative_dna rejects a model reply with text before its code fence | fixed |
+| #491 | The migrate and compaction lock files can have two holders at once | fixed |
+| #492 | The app's health check may send the bridge token through an HTTP proxy | fixed-audit |
+| #493 | The app and the bridge resolve an empty or ~ KINDLED_HOME differently | fixed-audit |
+| #494 | The app config is written non-atomically, so an interrupted write leaves it unreadable | fixed-audit |
+| #495 | The clamp helpers disagree on NaN: five give the maximum, clamp_importance gives zero | fixed |
+| #497 | The resonance store skips WAL for any path containing :memory: | fixed |
+| #500 | A damaged image or file blob is trusted forever because an existing name skips the write | fixed |
+| #508 | PendingQueue.claim() holds the queue lock across an fsync, delaying chat turns as the queu | fixed |
+| #509 | The soul-candidate repair leaves a permanently unreadable row unrepaired for good | blocked |
+| #510 | A failed quarantine write blocks the consolidation queue head every tick | fixed |
+| #512 | The attunement backfill never finds any chat turns, so it never starts | fixed |
+| #513 | The "recovering" flag in /persona/state can never be true, so the reconnect banner never s | fixed |
+| #515 | Research completion is scored against an always-empty "recent conversation" | fixed |
+| #516 | Migrated soul candidates are written as "pending", which no reviewer or lister reads | fixed |
+| #517 | Grief recency ranking decays on a different curve than the grief intensity it ranks | fixed |
+| #518 | The gallery load and the initiate read/dismiss receipt skip the stale-credential recovery  | fixed |
+| #519 | Two different part-of-day words for the same local hour in persona-facing text | fixed |
+| #520 | Sentence truncation in daemon_state can cut an engine summary down to two characters | fixed |
+| #521 | The persona retracts a real tool action on the next turn and redoes it, repeating every tu | fixed |
+| #544 | The brain's dedicated `CLAUDE_CONFIG_DIR` still gets the user's claude.ai account skills,  | fixed |
+| #549 | Recall count never fades, so a memory recalled about ten times can never be forgotten | fixed |
+| #559 | Low-severity leftovers found during the emotion rework audit | fixed |
+| #567 | Emotion rework: Rework (or at least examine) the body emotions and body state as a whole,  | fixed |
+| #605 | A crash between an archive write and its commit marker can archive the same turns twice on | fixed |
+| #646 | One unloadable JSONL line aborts the whole read in iter_jsonl and parse_jsonl | blocked |
+| #647 | A failed write can leave a database transaction open in other MemoryStore write paths | fixed |
+| #723 | The consolidation gate's correction and continuation verdicts store a new row instead of u | fixed |
+| #829 | The outreach review judges all its queued candidates in one model call, each in view of th | fixed |
+| #838 | A file that cannot be read is skipped or defaulted and left damaged, so it fails again on  | blocked |
+| #852 | Self-model unnamed pressure can never fire: it needs four feelings to be absent, not low | fixed |
+| #854 | Attunement detector: catch the model's quirks in what it returns, the way feeling names ar | fixed |
+| #868 | Feeling names added as placeholders keep their default description and values | blocked |
+| #882 | Weekly mutation workflow red since 2026-11-01: first-pass failures under mutmut, and the m | partial |
+| #884 | An acknowledged file raises no new alarm for 7 days, even if it is damaged again | blocked |
+| #885 | A maintenance run stopped after forgetting re-runs forgetting, counting twice toward delet | fixed |
+| #890 | With a damaged settings file and no backup, a kindled set to a local model falls back to C | fixed |
+| #894 | Background memory grouping rewrites every memory's group columns, which nothing reads, and | fixed |
+| #895 | A reply that fails for any unrecognised reason tells the user to check their Claude sign-i | fixed |
+| #896 | `nell migrate --output  --force` deletes a Kindled's folder, even while it is running | fixed |
+| #898 | The set-up window does not show what an import left out, and cannot import again over the  | fixed |
+| #928 | One bad number in the emotion vocabulary stops the merge of two spellings of a feeling | blocked |
+| #929 | Waiting pass-2 items are lost when their queue file can't be read for a moment | fixed |
+| #931 | The attunement backfill doesn't continue after chat interrupts it until the next restart | fixed |
+| #968 | One damaged letter in a memory's text makes every read that meets that memory fail | partial |
+| #969 | A passing read error can replace a good emotion state with one replayed from a backup | fixed |
+| #970 | The test-growth check can run out of memory on a large pull request | fixed |
+| #971 | A damaged word in the peer link database can undo a block, or use up a peer's daily model  | fixed |
+| #972 | A state file that is a link to a missing place is replaced by a fresh file | blocked |
+| #987 | Every reply on the Claude path first waits for a new tool server to start | fixed |
+| #999 | Track record keeps "unclear" when a real reply comes later | fixed (mirrored upstream PR #1042) |
+| #1008 | Half an emoji: check the readers of model answers that #1004 leaves out | fixed |
+| #1013 | A conversation that can't be extracted is retried every minute once its first pause is ove | fixed |
+| #1021 | SQLite's integrity check can miss damage in the memory database, and memories can be overw | fixed |
+| #1024 | The CI job for the shipped Python does not run the shipped build | fixed-audit |
+| #1025 | After a clock that ran ahead, she can read negative times, and memory links fade for the w | fixed (mirrored upstream PR #1028) |
+| #1026 | The count of ignored messages is wrong when thousands of decisions passed without an answe | fixed |
+| #1027 | After the clock ran ahead, what is said next never becomes a memory | fixed |
+| #1036 | A closed interest named again by pass 2 or the sweep doesn't keep the added pull | fixed |
+| #1037 | The warning about a damaged JSONL line writes its content to the log | blocked |
+| #1040 | A streamed reply ignores its final text once a piece has arrived: the work-limit note is l | fixed |
