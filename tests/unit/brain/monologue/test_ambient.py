@@ -178,7 +178,15 @@ def test_switch_off_is_todays_block(tmp_path):
         write_trace_memory(store, t, feed_digest="d", persona_dir=tmp_path, live=False)
     block = build_interior_continuity_block(store)
     footer = block.splitlines()[-1]
-    expected = "\n".join([OLD_HEADER] + ["· " + t for t in reversed(ts)])[:1200]
+    # #85: the switch-off block now accumulates WHOLE notes under the cap
+    # (newest first) instead of hard-slicing the joined block at 1200
+    # mid-note — the slice was the defect this test used to pin.
+    expected = OLD_HEADER
+    for t in reversed(ts):
+        candidate = expected + "\n· " + t
+        if len(candidate) > 1200:
+            break
+        expected = candidate
     assert block == expected + "\n" + footer
 
 
