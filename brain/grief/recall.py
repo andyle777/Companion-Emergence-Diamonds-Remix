@@ -15,12 +15,23 @@ from pathlib import Path
 
 from brain.grief import breadcrumb, policy
 from brain.memory.store import MemoryStore
+from brain.utils.clamp import clamp
 
 log = logging.getLogger(__name__)
 
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 10.0) -> float:
-    return max(lo, min(hi, x))
+    # The shared clamp (#495): NaN reads as lo, never hi.
+    return clamp(x, lo, hi)
+
+
+def recency_factor(lived_days: float) -> float:
+    """The one grief recency curve (#517): a true half-life over
+    policy.RECENCY_LIVED_DAYS_HALF_LIFE lived-days — 0.5 at one half-life,
+    0.25 at two. Intensity (here) and the prompt's grave/arc ranking share
+    this helper so what is ranked decays on the curve it is ranked by."""
+    d = max(lived_days, 0.0)
+    return 0.5 ** (d / policy.RECENCY_LIVED_DAYS_HALF_LIFE)
 
 
 def compute_touch_intensity(
@@ -50,9 +61,7 @@ def compute_touch_intensity(
     Note:
         salience_at_drop is NOT a factor — see spec §3 for why.
     """
-    d = max(lived_days_since_loss, 0.0)
-    half_life = policy.RECENCY_LIVED_DAYS_HALF_LIFE
-    recency = 0.5 ** (d / half_life)
+    recency = recency_factor(lived_days_since_loss)
     raw = grave_emotion_max * policy.RECALL_TOUCH_SCALE * recency
     return _clamp(raw)
 
