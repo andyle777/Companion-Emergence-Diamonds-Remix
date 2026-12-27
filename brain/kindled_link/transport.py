@@ -40,6 +40,11 @@ _NO_DIR = Path("/dev/null")
 # wanted.)
 _INBOUND_BLOCKED_CONSENT = frozenset({"blocked", "revoked", "paused"})
 
+# #971: the gate fails CLOSED. Only these states may receive inbound; any
+# other value — including a corrupted/unknown state read back from the DB —
+# is treated as blocked, never as permission to process.
+_INBOUND_ALLOWED_CONSENT = frozenset({"pending_local", "pending_remote", "paired"})
+
 
 def send_message(
     store: KindledLinkStore,
@@ -213,7 +218,7 @@ def poll_and_ingest(
         # Drop (ack) their items so the relay stops redelivering. A never-seen
         # peer (get_peer None) is the first-contact/pairing case and proceeds.
         peer = store.get_peer(sender_id)
-        if peer is not None and peer["consent_state"] in _INBOUND_BLOCKED_CONSENT:
+        if peer is not None and peer["consent_state"] not in _INBOUND_ALLOWED_CONSENT:
             for it in items:
                 to_ack.append(it["id"])
             log_transport(
