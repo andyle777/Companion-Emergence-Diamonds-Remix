@@ -88,6 +88,7 @@ class _Recording(LLMProvider):
         self.messages: list[ChatMessage] = []
         self.options: dict[str, Any] = {}
         self.tools: list[dict] = []
+        self.calls: list[list[ChatMessage]] = []
 
     def name(self) -> str:
         return "recording"
@@ -101,6 +102,7 @@ class _Recording(LLMProvider):
             dict(options or {}),
             list(tools or []),
         )
+        self.calls.append(list(messages))
         return ChatResponse(content="hello", tool_calls=())
 
 
@@ -172,7 +174,11 @@ def test_ollama_turn_keeps_bare_names_and_leaves_no_slot(tmp_path: Path) -> None
         assert TOOL_PREFIX_SLOT not in text
     assert "`get_soul`" in system and "open it with read_full_memory" in system
     # The user's own words go out as typed: history is never rewritten.
-    assert [m for m in provider.messages if m.role == "user"][-1].content == (
+    # (#83: a substantive turn with no monologue now gets ONE bounded
+    # re-prompt call afterwards, so this asserts on the FIRST call — the
+    # reply call — whose history is the one that must stay verbatim.)
+    first_call = provider.calls[0]
+    assert [m for m in first_call if m.role == "user"][-1].content == (
         "Tell me what we said about Jordan last time."
     )
 
