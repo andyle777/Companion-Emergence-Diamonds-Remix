@@ -1,20 +1,17 @@
 import { useState, type ReactNode } from "react";
 import { WButton, WizardShell } from "../components";
-import type { MigrationReport, SkippedMemory } from "../../appConfig";
+import { parseMigrationReport, type MigrationReport, type SkippedMemory } from "../../appConfig";
 
 // ---------------------------------------------------------------------------
 // Parser
 // ---------------------------------------------------------------------------
 
+// #898: the report is NOT the last line of the output — the wizard appends
+// service/CLI trailer lines after the command's stdout. parseMigrationReport
+// scans every line for the report JSON. The wizard also passes the report
+// as its own field (Props.result.report), which wins when present.
 function tryParseMigrationReport(stdout: string): MigrationReport | null {
-  const last = stdout.trim().split("\n").pop() ?? "";
-  try {
-    const obj = JSON.parse(last) as Record<string, unknown>;
-    if (obj && obj.kind === "MigrationReport") return obj as unknown as MigrationReport;
-  } catch {
-    /* not JSON — fall through */
-  }
-  return null;
+  return parseMigrationReport(stdout);
 }
 
 // ---------------------------------------------------------------------------
@@ -179,13 +176,28 @@ function MigrateSummary({ report }: { report: MigrationReport }) {
 interface Props {
   step: number;
   totalSteps: number;
-  result: { ok: boolean; output: string; error: string } | null;
+  result: { ok: boolean; output: string; error: string; report?: MigrationReport | null } | null;
   onRetry: () => void;
+  /** #898: re-run the import with force — offered when the failure is an
+   *  existing persona of the same name, so the import can be retried over
+   *  it from this window. */
+  onForceRetry?: () => void;
+  /** #898: advance from a held summary (an import that skipped memories
+   *  does not auto-advance). */
+  onContinue?: () => void;
   onBack: () => void;
   avatar: ReactNode;
 }
 
-export function StepInstalling({ step, totalSteps, result, onRetry, onBack, avatar }: Props) {
+export function StepInstalling({ step, totalSteps, result, onRetry, onForceRetry, onContinue, onBack, avatar }: Props) {
+  // #898: replacing an existing persona is destructive enough to confirm
+  // in place before the force re-run starts.
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  const report = result?.ok ? (result.report ?? tryParseMigrationReport(result.output)) : null;
+  const heldForSkips = Boolean(report && report.memories_skipped.length > 0);
+  const nameExistsFailure = Boolean(
+    result && !result.ok && /already exists/i.test(`${result.output}\n${result.error}`),
+  );
   return (
     <WizardShell
       step={step}
@@ -194,8 +206,12 @@ export function StepInstalling({ step, totalSteps, result, onRetry, onBack, avat
       subtitle={
         result
           ? result.ok
-            ? "Your persona is ready. Opening Companion Emergence…"
-            : "The migrator returned a non-zero exit. Inspect the error and retry."
+            ? heldForSkips
+              ? "Your persona is ready — but the import left some memories out. Review them below, then Continue."
+              : "Your persona is ready. Opening Companion Emergence…"
+            : nameExistsFailure
+              ? "A persona with this name already exists. You can go back and pick another name, or replace the existing one and import over it (a migrate backs the old persona up first)."
+              : "The migrator returned a non-zero exit. Inspect the error and retry."
           : "Running uv run nell init — this may take a minute for migration runs."
       }
       avatar={avatar}
@@ -205,8 +221,18 @@ export function StepInstalling({ step, totalSteps, result, onRetry, onBack, avat
             <WButton variant="ghost" onClick={onBack} small>
               ← Back
             </WButton>
-            <WButton onClick={onRetry}>Retry →</WButton>
+            {nameExistsFailure && onForceRetry ? (
+              confirmReplace ? (
+                <WButton onClick={onForceRetry}>Confirm: replace it and import →</WButton>
+              ) : (
+                <WButton onClick={() => setConfirmReplace(true)}>Replace existing and import →</WButton>
+              )
+            ) : (
+              <WButton onClick={onRetry}>Retry →</WButton>
+            )}
           </>
+        ) : result && result.ok && heldForSkips && onContinue ? (
+          <WButton onClick={onContinue}>Continue →</WButton>
         ) : (
           <span
             style={{
@@ -225,14 +251,11 @@ export function StepInstalling({ step, totalSteps, result, onRetry, onBack, avat
       {result && (
         <div>
           {result.ok ? (
-            (() => {
-              const report = tryParseMigrationReport(result.output);
-              return report ? (
-                <MigrationSummaryCard report={report} />
-              ) : (
-                <pre style={preStyle}>{result.output}</pre>
-              );
-            })()
+            report ? (
+              <MigrationSummaryCard report={report} />
+            ) : (
+              <pre style={preStyle}>{result.output}</pre>
+            )
           ) : (
             <pre style={preStyle}>{`${result.output}\n\n${result.error}`}</pre>
           )}
