@@ -246,6 +246,19 @@ class KindledLinkStore:
         if peer is None:
             raise ConsentTransitionError(f"no such peer: {peer_id!r}")
         current = peer["consent_state"]
+        # #971: an unknown/corrupted current state has no transition table
+        # entry (the old code raised KeyError, so the user could not even
+        # re-block). A cutoff transition is always allowed from an unknown
+        # state; anything else is still refused.
+        if current not in _ALLOWED_TRANSITIONS:
+            if new_state in ("blocked", "revoked", "paused"):
+                self._conn.execute(
+                    "UPDATE peers SET consent_state = ?, updated_at = ? WHERE peer_id = ?",
+                    (new_state, now.isoformat(), peer_id),
+                )
+                self._conn.commit()
+                return
+            raise ConsentTransitionError(f"{current} -> {new_state} not allowed")
         if new_state not in _ALLOWED_TRANSITIONS[current]:
             raise ConsentTransitionError(f"{current} -> {new_state} not allowed")
         self._conn.execute(
