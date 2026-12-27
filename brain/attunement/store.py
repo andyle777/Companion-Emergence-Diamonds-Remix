@@ -85,6 +85,64 @@ def _normalise(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFC", text)).strip().casefold()
 
 
+def tidy_canonical_key(raw: str) -> str:
+    """The one tidier of an attunement canonical key (#854), mirroring the
+    feeling-name tidier (`brain.emotion.vocabulary.canonical_name`): NFC,
+    lowercase, every run of characters that are not letters, digits or
+    combining marks becomes one underscore, underscores trimmed from both
+    ends. A model's rewording of one pattern ("User Likes--Green Tea!") then
+    keys the same as the original instead of minting a new pattern, because
+    `pattern_id` hashes the exact key. A key that is empty once tidied is
+    refused by the gate in `merge_into_learned` / the detector's parser.
+    """
+    text = unicodedata.normalize("NFC", unicodedata.normalize("NFC", raw).lower())
+    out: list[str] = []
+    for char in text:
+        if char.isalnum() or unicodedata.category(char).startswith("M"):
+            out.append(char)
+        elif out and out[-1] != "_":
+            out.append("_")
+    return "".join(out).strip("_")
+
+
+def _pattern_for_tidied_key(
+    patterns, category: str, tidied_key: str
+) -> LearnedPattern | None:
+    """The existing pattern in `category` whose canonical key tidies to
+    `tidied_key` (#854), or None. First match in file order wins."""
+    for pattern in patterns:
+        if pattern.category == category and tidy_canonical_key(pattern.canonical_key) == tidied_key:
+            return pattern
+    return None
+
+
+_NEAR_DUPLICATE_JACCARD = 0.8
+
+
+def _near_duplicate(
+    patterns, category: str, tidied_key: str
+) -> LearnedPattern | None:
+    """An existing pattern in `category` whose tidied key is a near-duplicate
+    of `tidied_key` (token-set Jaccard >= 0.8 — a rewording or a word-order
+    shuffle of the same key), or None. The best match wins; ties keep the
+    first, so the choice is deterministic in file order."""
+    tokens = frozenset(tidied_key.split("_")) - {""}
+    if not tokens:
+        return None
+    best: LearnedPattern | None = None
+    best_score = 0.0
+    for pattern in patterns:
+        if pattern.category != category:
+            continue
+        other = frozenset(tidy_canonical_key(pattern.canonical_key).split("_")) - {""}
+        if not other:
+            continue
+        score = len(tokens & other) / len(tokens | other)
+        if score >= _NEAR_DUPLICATE_JACCARD and score > best_score:
+            best, best_score = pattern, score
+    return best
+
+
 _LEARNED_PATTERNS_FILE = "learned_patterns.jsonl"
 _REJECTIONS_FILE = "attunement_rejections.jsonl"
 _EXAMPLES_CAP = 5
@@ -200,7 +258,23 @@ def merge_into_learned(
             _log_rejection(persona_dir, candidate, "evidence_quote_not_in_turn")
             continue
 
+        # #854: a pattern's identity is its TIDIED key, not the exact string
+        # the model happened to return — a reworded respelling of a known
+        # pattern merges into it instead of minting a new pattern. The
+        # stored canonical_key (and a new pattern's id) keep the first-seen
+        # spelling, as before; only the matching is canonicalised. A key
+        # that is empty once tidied is refused.
+        tidied_key = tidy_canonical_key(candidate.canonical_key)
+        if not tidied_key:
+            _log_rejection(persona_dir, candidate, "canonical_key_empty_once_tidied")
+            continue
         pid = pattern_id(candidate.category, candidate.canonical_key)
+        if pid not in existing:
+            match = _pattern_for_tidied_key(existing.values(), candidate.category, tidied_key)
+            if match is None:
+                match = _near_duplicate(existing.values(), candidate.category, tidied_key)
+            if match is not None:
+                pid = match.id
         if pid in existing:
             prev = existing[pid]
             new_count = prev.evidence_count + 1
