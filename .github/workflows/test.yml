@@ -93,8 +93,8 @@ jobs:
       # globbing switched off, and every word is passed to pytest as one quoted argument.
       # WORKERS other than 1 runs pytest-xdist: `--dist loadgroup` keeps each xdist_group
       # mark's tests on one worker (the tests sharing a real resource), and `-p no:tdd-guard`
-      # stops the tdd-guard plugin, which every worker would otherwise load and make write the
-      # same status file. The push and pull_request run above uses `-n auto` too; this step
+      # stops the tdd-guard plugin, which every worker would otherwise load and make write
+      # the same status file. The push and pull_request run above uses `-n auto` too; this step
       # defaults to 1 (serial) so a single failing test can be reproduced faithfully. `shell: bash`
       # so the same script runs on all three OSes (Windows would otherwise use pwsh).
       - name: Run pytest (selected tests)
@@ -316,16 +316,29 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.13
-        run: uv python install 3.13
+      # #1024: run the SHIPPED runtime, not whatever 3.13.x is newest.
+      # app/build_python_runtime.sh pins python-build-standalone tag 20250115
+      # / CPython 3.13.1 (SQLite 3.47.1); `uv python install 3.13` tracks the
+      # newest 3.13.x build, whose different SQLite let version-dependent
+      # faults (cf. #1021) pass unseen.
+      - name: Fetch the shipped Python runtime (python-build-standalone 20250115, CPython 3.13.1)
+        run: |
+          asset="cpython-3.13.1+20250115-x86_64-unknown-linux-gnu-install_only.tar.gz"
+          curl -fsSL -o /tmp/pbs.tar.gz "https://github.com/astral-sh/python-build-standalone/releases/download/20250115/${asset}"
+          mkdir -p "$RUNNER_TEMP/pbs"
+          tar -xzf /tmp/pbs.tar.gz -C "$RUNNER_TEMP/pbs" --strip-components=1
+          echo "PBS_PYTHON=$RUNNER_TEMP/pbs/bin/python3" >> "$GITHUB_ENV"
+
+      - name: Print the shipped runtime versions
+        run: '"$PBS_PYTHON" -c "import sys, sqlite3; print(sys.version); print(\"SQLite\", sqlite3.sqlite_version)"'
 
       - name: Install dependencies
-        run: uv sync --all-extras --python 3.13
+        run: uv sync --all-extras --python "$PBS_PYTHON"
 
       - name: Run bridge tests
         env:
           KINDLED_RUN_STRESS: "1"  # adds the 60s C15(c) write-lock stress test and its stand-in tests (#421, #540)
-        run: uv run --python 3.13 pytest tests/bridge tests/unit/brain/bridge -v --tb=short
+        run: uv run --python "$PBS_PYTHON" pytest tests/bridge tests/unit/brain/bridge -v --tb=short
 
   # #740: `requires-python` has no upper bound, so a dev machine whose default Python is 3.14 builds its .venv there,
   # and a break that only shows on 3.14 passed CI twice (#678, #700). The whole suite, on one OS: both breaks were
