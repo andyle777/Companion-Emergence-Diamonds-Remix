@@ -133,6 +133,11 @@ class EngineState:
     rows are numbered in the order they were inserted): the apply step raises it with each memory event it folds, and a
     rebuild or a catch-up raises it to the highest rowid among the rows it read. It never goes down. None: no row seen yet,
     or a state written before the field existed, or a stored value that was not a whole number of 0 or more.
+
+    `climax_reset_pending` is the deferred climax reset (#567): a commit whose stored climax reached the threshold
+    sets it instead of resetting in its own fold, and the next fold applies the reset before folding its own event.
+    It is saved with the state so the deferral survives the drain that ends between the two folds. False: no reset
+    is owed, or a state written before the field existed.
     """
 
     saved_at: datetime | None = None
@@ -145,6 +150,7 @@ class EngineState:
     queue_line: int = 0
     switch_over_at: datetime | None = None
     rows_through: int | None = None
+    climax_reset_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -410,7 +416,8 @@ def fold_event(state: EngineState, event: Event, now: datetime) -> None:
 
     A future event time and a future `last_update` are held to `now` first (the persona's start date is dated at the held time too). A commit, an assignment and a showing fold each
     of the event's emotions at weight `modifier x repeat factor`; a commit then keeps the persona's start date and, when its
-    stored climax is 7 or more, applies the climax reset after its own emotions are in. An event with no emotions folds
+    stored climax is 7 or more, owes the climax reset to the START of the next fold instead of applying it in its own (#567),
+    so the climax stays visible in the short averages — and in the body state built from them — until then. An event with no emotions folds
     nothing and writes or advances no repeat record; a commit or an assignment of a memory that is already a window old keeps
     none either (`_repeat_factor`). A change folds, for each average, the stored average plus the signed amount (no history:
     base 0), held to 0-10, at weight 1 (it has no modifier and no repeat factor). A start event keeps the persona's start date
@@ -432,6 +439,12 @@ def fold_event(state: EngineState, event: Event, now: datetime) -> None:
         raise ValueError(f"cannot fold an event with a non-finite value or modifier: {event.kind} {event.memory_id}")
     if state.last_update is not None and state.last_update > now:
         state.last_update = now
+    # The deferred climax reset (#567): a reset owed by an earlier fold is released here, at the start of
+    # this fold, before this event's own emotions go in — the same order the same-fold reset used to apply
+    # (the reaching fold's emotions first, then the reset), one fold later.
+    if state.climax_reset_pending:
+        state.climax_reset_pending = False
+        apply_climax_reset(state)
     at = min(event.at, now)
     if event.kind == "start":
         _fold_persona_start(state, at)
@@ -451,11 +464,14 @@ def fold_event(state: EngineState, event: Event, now: datetime) -> None:
     for name, value in event.emotions.items():
         fold_entry(state, name, value, w, at)
     if event.kind == "commit" and event.climax >= dev_constants.EMOTION_CLIMAX_THRESHOLD:
-        apply_climax_reset(state)
+        # Deferred, not immediate (#567): the reset fires at the start of the NEXT fold, so this fold's climax
+        # stays in the short averages — and in the body state built from them — until then.
+        state.climax_reset_pending = True
 
 
 def apply_climax_reset(state: EngineState) -> None:
-    """The post-climax reset, on the stored short averages only.
+    """The post-climax reset, on the stored short averages only. Applied by `fold_event` at the start of the
+    fold after the one whose stored climax reached the threshold (#567), never in the reaching fold itself.
 
     Not an entry: it adds no weight and leaves the long averages and every last-entry day alone. Arousal x 0.2 (never below
     the floor), desire x 0.6, comfort_seeking and rest_need + 2 (held to 10), climax set to 0; each only when present.
