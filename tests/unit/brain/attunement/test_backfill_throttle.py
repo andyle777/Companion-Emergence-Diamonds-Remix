@@ -29,10 +29,10 @@ def _make_buffer_file(persona_dir: Path, n_turns: int) -> None:
     convs.mkdir(parents=True, exist_ok=True)
     lines = [
         json.dumps({
-            "id": f"m-{i}",
-            "role": "user",
+            "session_id": "main",
+            "speaker": "user",
             "ts": f"2026-05-{(i % 28) + 1:02d}T12:00:00Z",
-            "content": f"this is message number {i} in the conversation",
+            "text": f"this is message number {i} in the conversation",
         })
         for i in range(n_turns)
     ]
