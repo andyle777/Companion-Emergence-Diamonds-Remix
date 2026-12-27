@@ -87,7 +87,7 @@ def _save_state(persona_dir: Path, state: dict) -> None:
 
 
 def _write_and_return(
-    persona_dir: Path, *, repaired: int, expired: int
+    persona_dir: Path, *, repaired: int, expired: int, skipped_ids: list[str] | None = None
 ) -> SoulCandidateRepairReport:
     completed_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     state = {
@@ -96,6 +96,11 @@ def _write_and_return(
         "expired": expired,
         "completed_at": completed_at,
     }
+    if skipped_ids:
+        # #509: a partially-skipped repair is complete for the rows it did, but
+        # the skipped rows are recorded so a later start retries only them —
+        # without this they were dropped from the record and never retried.
+        state["skipped_ids"] = list(skipped_ids)
     _save_state(persona_dir, state)
     return SoulCandidateRepairReport(
         repaired=repaired,
@@ -117,7 +122,16 @@ def should_run_soul_candidate_repair(persona_dir: Path) -> bool:
     """
     existing = _load_state(persona_dir)
     if existing is not None and existing.get("status") == "complete":
-        return False
+        skipped = existing.get("skipped_ids") or []
+        if not skipped:
+            return False
+        # #509: complete, but some rows were skipped — run again iff one of
+        # those rows is still a target.
+        records = read_jsonl(persona_dir / _CANDIDATES_FILE)
+        return any(
+            _is_target(r) and str(r.get("memory_id") or "").strip() in skipped
+            for r in records
+        )
 
     records = read_jsonl(persona_dir / _CANDIDATES_FILE)
 
@@ -142,20 +156,37 @@ def run_soul_candidate_repair(
         Open MemoryStore for memory content lookup.  Provider-free — no LLM calls.
     """
     existing = _load_state(persona_dir)
+    only_ids: set[str] | None = None
+    base_repaired = 0
+    base_expired = 0
     if existing is not None and existing.get("status") == "complete":
-        return SoulCandidateRepairReport(
-            repaired=existing.get("repaired", 0),
-            expired=existing.get("expired", 0),
-            status="complete",
-            completed_at=existing.get("completed_at", ""),
-        )
+        skipped = existing.get("skipped_ids") or []
+        if not skipped:
+            return SoulCandidateRepairReport(
+                repaired=existing.get("repaired", 0),
+                expired=existing.get("expired", 0),
+                status="complete",
+                completed_at=existing.get("completed_at", ""),
+            )
+        # #509: a retry — only the previously skipped rows are targets, and
+        # the counts accumulate on top of the completing run's.
+        only_ids = {str(s) for s in skipped}
+        base_repaired = int(existing.get("repaired", 0))
+        base_expired = int(existing.get("expired", 0))
 
     candidates_path = persona_dir / _CANDIDATES_FILE
     if not candidates_path.exists():
-        return _write_and_return(persona_dir, repaired=0, expired=0)
+        return _write_and_return(persona_dir, repaired=base_repaired, expired=base_expired)
 
     with file_lock(candidates_path):
-        return _repair_locked(persona_dir, candidates_path, store=store)
+        return _repair_locked(
+            persona_dir,
+            candidates_path,
+            store=store,
+            only_ids=only_ids,
+            base_repaired=base_repaired,
+            base_expired=base_expired,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +199,9 @@ def _repair_locked(
     candidates_path: Path,
     *,
     store: MemoryStore,
+    only_ids: set[str] | None = None,
+    base_repaired: int = 0,
+    base_expired: int = 0,
 ) -> SoulCandidateRepairReport:
     """Read-modify-rewrite with the file lock already held by the caller."""
     try:
@@ -188,6 +222,8 @@ def _repair_locked(
     for record in records:
         if not _is_target(record):
             continue
+        if only_ids is not None and str(record.get("memory_id") or "").strip() not in only_ids:
+            continue  # #509 retry: only the previously skipped rows are targets
         targets += 1
 
         old_text = str(record.get("text") or "").strip()
@@ -238,7 +274,12 @@ def _repair_locked(
     if repaired > 0 or expired > 0:
         _save_candidates(candidates_path, records)
 
-    return _write_and_return(persona_dir, repaired=repaired, expired=expired)
+    return _write_and_return(
+        persona_dir,
+        repaired=base_repaired + repaired,
+        expired=base_expired + expired,
+        skipped_ids=skipped_ids,
+    )
 
 
 def _is_target(record: dict) -> bool:
