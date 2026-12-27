@@ -49,6 +49,12 @@ _TEMPLATES: dict[str, str] = {
     ),
     "unanswered": prompt_strings.register("initiate.memory.templates.unanswered"),
     "dismissed": prompt_strings.register("initiate.memory.templates.dismissed"),
+    # #559: the notes runner writes state="note" for a note wired into a
+    # folder; without its own template those memories fell back to the
+    # "delivered" wording (a reach-out the user hasn't seen) for something
+    # that was never sent. Kept as a literal here until the templates are
+    # next externalized.
+    "note": "I left a note for {user_name} about {subject}: {message_quoted}. It is a note for my own keeping, not a message I sent.",
 }
 
 
