@@ -1108,11 +1108,13 @@ def test_the_saved_file_has_the_documented_shape(tmp_path: Path) -> None:
         "switch_over_at",
         "queue_line",
         "rows_through",
+        "climax_reset_pending",
         "repeats",
         "emotions",
     }
     assert data["queue_line"] == 0
     assert data["rows_through"] is None  # `_full_state` sees no row
+    assert data["climax_reset_pending"] is False  # `_full_state` owes no climax reset (#567)
     for key in ("saved_at", "reset_at", "last_update", "persona_start_at", "switch_over_at"):
         assert data[key].endswith("Z"), key
     assert data["saved_at"] == "2026-06-10T15:30:00Z"
