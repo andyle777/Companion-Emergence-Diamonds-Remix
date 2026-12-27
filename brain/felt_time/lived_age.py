@@ -13,6 +13,8 @@ don't accumulate.
 
 from dataclasses import dataclass
 
+from brain.utils.clamp import clamp
+
 
 @dataclass(frozen=True)
 class Coefficients:
@@ -61,8 +63,8 @@ def narrative_weight(arc_inputs: list[tuple[float, float]], *, horizon: float) -
 
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    """Clamp x to [lo, hi]."""
-    return max(lo, min(hi, x))
+    """Clamp x to [lo, hi] (the shared clamp, #495: NaN reads as lo)."""
+    return clamp(x, lo, hi)
 
 
 def rate_per_hour(drivers: IntensityDrivers, *, coef: Coefficients = DEFAULTS) -> float:
