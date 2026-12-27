@@ -74,22 +74,28 @@ def _d_rows(persona) -> list[dict]:
 
 
 def test_r1_an_unsure_first_reply_is_retried_once_on_the_generative_tier(tmp_path, monkeypatch) -> None:
-    gate = _Fake("gate-haiku", _decisions((1, "promote", "low"), (2, "filter", "high")))
-    retry = _Fake("retry-sonnet", _decisions((1, "promote", "high"), (2, "filter", "high")))
+    # #829: one D call per candidate. Candidate 1's first reply is unsure, so
+    # its call alone is retried on the generative tier; candidate 2's clean
+    # filter reply is not retried.
+    gate = _Fake("gate-haiku", _decisions((1, "promote", "low")), _decisions((1, "filter", "high")))
+    retry = _Fake("retry-sonnet", _decisions((1, "promote", "high")))
     persona, ids, composed = _tick(tmp_path, monkeypatch, gate, retry)
-    assert len(gate.calls) == 1 and retry.calls == gate.calls  # once, with the same system and user text
-    (row,) = _d_rows(persona)
-    assert (row["model_tier_used"], row["model"]) == ("sonnet", "retry-sonnet")
-    assert composed == [ids[0]]  # the retry's decisions are the ones applied
+    assert len(gate.calls) == 2 and retry.calls == [gate.calls[0]]  # the retry repeats candidate 1's call, same system and user text
+    rows = _d_rows(persona)
+    assert (rows[0]["model_tier_used"], rows[0]["model"]) == ("sonnet", "retry-sonnet")
+    assert (rows[1]["model_tier_used"], rows[1]["model"]) == ("haiku", "gate-haiku")
+    assert composed == [ids[0]]  # the retry's decision is the one applied
 
 
 def test_r2_a_malformed_first_reply_is_retried_once_on_the_generative_tier(tmp_path, monkeypatch) -> None:
-    gate = _Fake("gate-haiku", "not json at all")
-    retry = _Fake("retry-sonnet", _decisions((1, "filter", "high"), (2, "promote", "high")))
+    # #829: candidate 1's malformed first reply is retried on the generative
+    # tier (its retry filters it); candidate 2's clean reply promotes it.
+    gate = _Fake("gate-haiku", "not json at all", _decisions((1, "promote", "high")))
+    retry = _Fake("retry-sonnet", _decisions((1, "filter", "high")))
     persona, ids, composed = _tick(tmp_path, monkeypatch, gate, retry)
-    assert len(gate.calls) == 1 and retry.calls == gate.calls
-    (row,) = _d_rows(persona)
-    assert (row["model_tier_used"], row["model"], row["failure_type"]) == ("sonnet", "retry-sonnet", None)
+    assert len(gate.calls) == 2 and retry.calls == [gate.calls[0]]
+    rows = _d_rows(persona)
+    assert (rows[0]["model_tier_used"], rows[0]["model"], rows[0]["failure_type"]) == ("sonnet", "retry-sonnet", None)
     assert composed == [ids[1]]
 
 
@@ -108,13 +114,15 @@ _UNSURE = _decisions((1, "promote", "low"), (2, "filter", "high"))
     ],
 )
 def test_r4_every_row_records_the_model_that_made_its_call(tmp_path, monkeypatch, gate_reply, retry_reply, want) -> None:
-    persona, _ids, _composed = _tick(tmp_path, monkeypatch, _Fake("gate-haiku", gate_reply), _Fake("retry-sonnet", retry_reply))
+    persona, _ids, _composed = _tick(
+        tmp_path, monkeypatch, _Fake("gate-haiku", gate_reply), _Fake("retry-sonnet", retry_reply), n=1
+    )
     (row,) = _d_rows(persona)
     assert (row["model_tier_used"], row["failure_type"], row["model"]) == want
 
 
 def test_r4_both_unsure_writes_a_sonnet_row_and_filters_with_the_existing_reason(tmp_path, monkeypatch) -> None:
-    persona, ids, composed = _tick(tmp_path, monkeypatch, _Fake("gate-haiku", _UNSURE), _Fake("retry-sonnet", _UNSURE))
+    persona, ids, composed = _tick(tmp_path, monkeypatch, _Fake("gate-haiku", _UNSURE), _Fake("retry-sonnet", _UNSURE), n=1)
     (row,) = _d_rows(persona)
     assert (row["model_tier_used"], row["failure_type"], row["model"]) == ("sonnet", "both_low_confidence", "retry-sonnet")
     draft = (persona / "draft_space.md").read_text(encoding="utf-8")
@@ -131,7 +139,10 @@ def test_r12_a_rate_limited_retry_keeps_todays_rule(tmp_path, monkeypatch) -> No
     (row,) = _d_rows(persona)
     assert (row["model_tier_used"], row["failure_type"], row["model"]) == ("sonnet", "rate_limit", "retry-sonnet")
     draft = (persona / "draft_space.md").read_text(encoding="utf-8")
-    assert all(i in draft for i in ids) and read_candidates(persona) == [] and composed == []
+    # #829: the rate-limited candidate is demoted as before; the candidate D
+    # never reached stays queued rather than being demoted unjudged.
+    assert ids[0] in draft and composed == []
+    assert [c.candidate_id for c in read_candidates(persona)] == [ids[1]]
 
 
 def test_r5_a_deferred_retry_writes_no_row_and_keeps_the_queue(tmp_path, monkeypatch) -> None:
@@ -163,8 +174,8 @@ def test_r14_a_label_that_is_not_a_string_is_written_as_null(tmp_path, monkeypat
     gate = MagicMock()
     gate.generate.return_value = _decisions((1, "promote", "high"), (2, "filter", "high"))  # a reply string; the label is a mock
     persona, _ids, _composed = _tick(tmp_path, monkeypatch, gate, _Fake("retry-sonnet", "unused"))
-    (row,) = _d_rows(persona)
-    assert (row["model_tier_used"], row["model"]) == ("haiku", None)
+    rows = _d_rows(persona)
+    assert [(r["model_tier_used"], r["model"]) for r in rows] == [("haiku", None), ("haiku", None)]  # one row per candidate (#829)
 
 
 class _SlotFake(_Fake):
@@ -201,7 +212,7 @@ def test_r7_the_gate_and_the_retry_run_inside_the_ticks_one_slot(tmp_path, monke
     gate, retry = _SlotFake("gate-haiku", _UNSURE), _SlotFake("retry-sonnet", _decisions((1, "promote", "high")))
     held: list[bool] = []
     _persona, ids, composed = _tick(tmp_path, monkeypatch, gate, retry, slot_held=held)
-    assert gate.slot_held == [True] and retry.slot_held == [True] and held == [True, True]
+    assert gate.slot_held == [True, True] and retry.slot_held == [True, True] and held == [True, True]
     assert composed == [ids[0], ids[1]] and len(entered) == 1  # one slot for the whole tick, compose included
 
 
@@ -286,7 +297,8 @@ def _r13(tmp_path, monkeypatch, path) -> None:
     persona, ids, composed = _tick(tmp_path, monkeypatch, gate, _Fake("retry-sonnet", "x"))
     assert composed == []
     assert [c.candidate_id for c in read_candidates(persona)] == ids  # promoted candidates stay queued
-    assert len(_d_rows(persona)) == (1 if path == "compose_loop" else 3)  # the tick's own D row is written
+    # one D row per candidate (#829); the three-failure path also has its 2 seeded rows
+    assert len(_d_rows(persona)) == (2 if path == "compose_loop" else 4)
 
 
 def test_r13_chat_that_starts_during_d_stops_the_three_failure_promote_all(tmp_path, monkeypatch) -> None:
@@ -298,7 +310,9 @@ def test_r13_the_pause_comes_after_the_filter_demotes(tmp_path, monkeypatch) -> 
     """S20 stops composing only: a filter decision made in the same tick still goes to draft space."""
     from brain.initiate.emit import read_candidates
 
-    gate = _ChatStartsFake("gate-haiku", _decisions((1, "filter", "high"), (2, "promote", "high")))
+    # #829: one call per candidate — candidate 1's own reply filters it,
+    # candidate 2's own reply promotes it.
+    gate = _ChatStartsFake("gate-haiku", _decisions((1, "filter", "high")), _decisions((1, "promote", "high")))
     persona, ids, composed = _tick(tmp_path, monkeypatch, gate, _Fake("retry-sonnet", "x"))
     assert composed == []
     assert ids[0] in (persona / "draft_space.md").read_text(encoding="utf-8")
@@ -326,10 +340,11 @@ def test_r9_the_docstrings_say_what_the_retry_runs_on() -> None:
 
 
 def test_r3_a_clean_first_reply_makes_no_retry(tmp_path, monkeypatch) -> None:
-    gate = _Fake("gate-haiku", _decisions((1, "promote", "high"), (2, "filter", "medium")))
+    # #829: one call per candidate; both replies are clean, so neither is retried.
+    gate = _Fake("gate-haiku", _decisions((1, "promote", "high")), _decisions((1, "filter", "medium")))
     retry = _Fake("retry-sonnet", "unused")
     persona, ids, composed = _tick(tmp_path, monkeypatch, gate, retry)
-    assert len(gate.calls) == 1 and retry.calls == []
-    (row,) = _d_rows(persona)
-    assert (row["model_tier_used"], row["model"]) == ("haiku", "gate-haiku")
+    assert len(gate.calls) == 2 and retry.calls == []
+    rows = _d_rows(persona)
+    assert [(r["model_tier_used"], r["model"]) for r in rows] == [("haiku", "gate-haiku")] * 2
     assert composed == [ids[0]]
