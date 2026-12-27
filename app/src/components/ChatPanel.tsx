@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { acceptVoiceEdit, fetchActiveSession, fetchChatHistory, getBridgeCredentials, newSession, rejectVoiceEdit, snapshotSession, uploadImage, type MessageWaiting, type VoiceEditWaiting } from "../bridge";
+import { acceptVoiceEdit, fetchActiveSession, fetchChatHistory, newSession, rejectVoiceEdit, sendInitiateState, snapshotSession, uploadImage, type MessageWaiting, type VoiceEditWaiting } from "../bridge";
 import { subscribeToBridgeEvents, type EventStream } from "../bridgeEvents";
 import { InitiateBanner, type InitiateMessage } from "./InitiateBanner";
 import { VoiceEditPanel, type VoiceEditProposal } from "./VoiceEditPanel";
@@ -516,14 +516,10 @@ export function ChatPanel({ persona, onSpeakingChange, recovering = false, feltT
     // in its previous state until the next user action. We don't want to
     // surface an error to the user for an ambient receipt.
     try {
-      const creds = await getBridgeCredentials(persona);
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (creds.authToken) headers.Authorization = `Bearer ${creds.authToken}`;
-      await fetch(`${creds.url}/initiate/state`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ audit_id: auditId, new_state: newState }),
-      });
+      // #518: through bridgeFetch (via sendInitiateState) so a 401 from a
+      // restarted bridge's stale credential is reset and retried instead
+      // of being swallowed here with the receipt lost.
+      await sendInitiateState(persona, auditId, newState);
     } catch {
       // Silent — see comment above.
     }
