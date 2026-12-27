@@ -52,6 +52,7 @@ NO_INTERVAL_JOBS = (
     "research_recovery",
     "embedding_backfill",
     "extraction_backfill",
+    "attunement_backfill",
 )
 
 
@@ -266,6 +267,11 @@ def stubs(monkeypatch):
     monkeypatch.setattr(supervisor, "_run_judge_selftune_tick", rec("weekly_selftune"))
     monkeypatch.setattr(supervisor, "_run_finalize_tick", rec("finalize"))
     monkeypatch.setattr(supervisor, "_run_initiate_review_tick", rec("initiate_review"))
+    # #931: the attunement backfill job's due-checks and leaves are stood in for like the others.
+    monkeypatch.setattr(supervisor, "_attunement_should_run_backfill", lambda _pd: work["attunement_backfill"])
+    monkeypatch.setattr(supervisor, "_attunement_should_run_supplementary_backfill", lambda _pd: False)
+    monkeypatch.setattr(supervisor, "_attunement_run_backfill", rec("attunement_backfill"))
+    monkeypatch.setattr(supervisor, "_attunement_run_supplementary_backfill", rec("attunement_backfill"))
     # #523: the extraction backfill job stays real down to its one-chunk leaf.
     monkeypatch.setattr(supervisor.extraction_backfill, "has_work", lambda _pd: work["extraction_backfill"])
     monkeypatch.setattr(supervisor.extraction_backfill, "load_state", lambda _pd: {"status": "armed"})
@@ -297,13 +303,14 @@ def _fake_jobs(names, log, *, due=True):
 # ---------------------------------------------------------------------------
 
 
-def test_job_table_is_the_21_gated_jobs_in_the_s55_order(tmp_path):
+def test_job_table_is_the_22_gated_jobs_in_the_s55_order(tmp_path):
     names = [j.name for j in _real_jobs(_persona(tmp_path))]
     assert names == list(GATED_JOB_ORDER)
     # #523: the extraction backfill joined after the recall diagnostics flush; #591: the research recovery after the session
     # snapshot/prune; Engine 6 (#584): the emotion recovery rebuild runs first; #747: the emotion backfill job is gone;
-    # #650 finding 5: pass 2 is not a job (its own short-lived thread per reply)
-    assert len(names) == 21
+    # #650 finding 5: pass 2 is not a job (its own short-lived thread per reply);
+    # #931: the attunement backfill joined after the extraction backfill
+    assert len(names) == 22
     assert names[0] == "emotion_recovery_rebuild"
     # S85 (revised): the two floor-bootstrap RETRY jobs follow embedding backfill;
     # name-recall fix S100: the stuck-width re-measure follows them, and S164's
@@ -1242,6 +1249,7 @@ def test_c39_prune_keeps_a_session_opened_during_the_idle_window(tmp_path, monke
         reset_registry()
 
 
+@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
 def test_c39_prune_age_is_the_last_message_anchor_not_the_lull():
     src = inspect.getsource(supervisor._build_gated_jobs)
     assert "cli_throttle.time_since_last_message()" in src
