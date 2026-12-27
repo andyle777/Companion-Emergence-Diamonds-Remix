@@ -19,6 +19,7 @@ from pathlib import Path
 
 from brain.initiate.audit import read_recent_audit
 from brain.memory.store import MemoryStore
+from brain.utils.memory import list_conversation_memories
 from brain.persona_config import PersonaConfig
 from brain.utils.time import format_local, local_display
 
@@ -93,8 +94,11 @@ def build_recent_conversation_excerpt(
     cutoff = datetime.now(UTC) - timedelta(hours=hours)
     store = MemoryStore(store_path)
     try:
+        # Production ingest never stores memory_type="conversation" — extracted
+        # chat memories carry the conversation tag instead (#515), so the
+        # conversation-derived helper is the only reader that finds them.
         recent = [
-            memory for memory in store.list_by_type("conversation") if memory.created_at >= cutoff
+            memory for memory in list_conversation_memories(store) if memory.created_at >= cutoff
         ]
     finally:
         store.close()
