@@ -20,13 +20,15 @@ from typing import Literal
 from brain import prompt_strings
 from brain.grief import policy
 from brain.memory.store import Memory, MemoryStore
+from brain.utils.clamp import clamp
 
 # Text externalized to prompt_strings.toml [grief.breadcrumb] (issue #129 stage 2c).
 _ARC_CLOSE_PHRASE_SEGMENTS = prompt_strings.register_segments("grief.breadcrumb.arc_close_phrase_segments")
 
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 10.0) -> float:
-    return max(lo, min(hi, x))
+    # The shared clamp (#495): NaN reads as lo, never hi.
+    return clamp(x, lo, hi)
 
 
 def compute_drop_intensity(*, emotion_at_ingest_max: float) -> float:
