@@ -116,7 +116,9 @@ def classify_line(raw: str) -> LineVerdict:
     return LineVerdict(raw, text, None, "shape", type(data).__name__, None)
 
 
-def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) -> Iterator[dict]:
+def _parse_lines(
+    fh, path: Path, *, strict: bool = False, window: bool = False, on_unloadable: str = "raise"
+) -> Iterator[dict]:
     """Parse an open text stream of JSONL, skipping bad lines with a warning.
 
     The stream must be opened with ``errors="surrogateescape"``: a line whose
@@ -131,13 +133,18 @@ def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) 
     callers that must fail closed. The default is unchanged. Each line is judged by
     :func:`classify_line`.
 
-    One kind of line stops the read instead of being skipped, in strict mode too: a line the JSON parser
+    One kind of line stops the read by default, in strict mode too: a line the JSON parser
     cannot load at all (an integer past the interpreter's digit limit, nesting past the recursion limit).
     :class:`UnloadableJsonlLineError` comes out (the parser's own ``ValueError`` or ``RecursionError`` is its ``__cause__``),
-    as the parser's bare exception did before the parsers shared :func:`classify_line` (#643, #646). With ``window=True`` the text is
+    as the parser's bare exception did before the parsers shared :func:`classify_line` (#643, #646). The #646 caller audit
+    settled who may opt out: callers that rewrite, delete, or take a safety set from what they read keep the default
+    abort (``on_unloadable="raise"``); display/stat readers that lose nothing by missing one line pass
+    ``on_unloadable="skip"`` and the line is skipped with a warning (file, line, reason — never content, #1037). With ``window=True`` the text is
     a window of a larger file (``read_jsonl_tail``), so that error has no ``line`` (None) and its reason names the position in the
     window; the strict-mode :class:`JsonlLineError` keeps the window position as its ``line``.
     """
+    if on_unloadable not in ("raise", "skip"):
+        raise ValueError(f"on_unloadable must be 'raise' or 'skip', not {on_unloadable!r}")
     for line_index, raw in enumerate(fh, start=1):
         verdict = classify_line(raw)
         if verdict.kind is None:
@@ -145,11 +152,22 @@ def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) 
                 yield verdict.data
             continue
         if verdict.kind == "json" and not isinstance(verdict.exc, json.JSONDecodeError):
-            # A known, deliberate abort, to be fixed later (#646): one such line stops the whole read. These readers
-            # always stopped here; they now say so with a named error instead of the parser's bare exception.
-            # Skipping the line is not safe yet: callers that rewrite, delete or take a safety set from what they
-            # read would lose or fail to protect data, so #646 audits them first.
+            # #646 audit outcome: the abort is the default because callers that rewrite, delete or take a
+            # safety set from what they read would lose or fail to protect data if the line vanished
+            # silently. A caller the audit cleared as display/stat-only passes on_unloadable="skip" and
+            # the line is skipped with a warning instead (reason only — never the line's content, #1037).
             reason = verdict.reason or ""
+            if on_unloadable == "skip":
+                if window:
+                    logger.warning(
+                        "skipping unloadable jsonl line %d of the window in %s: %s",
+                        line_index,
+                        path,
+                        reason,
+                    )
+                else:
+                    logger.warning("skipping unloadable jsonl line %d in %s: %s", line_index, path, reason)
+                continue
             if window:
                 raise UnloadableJsonlLineError(
                     None, f"{reason} (line {line_index} of the window of the last lines read, not a file line)", path
@@ -157,33 +175,33 @@ def _parse_lines(fh, path: Path, *, strict: bool = False, window: bool = False) 
             raise UnloadableJsonlLineError(line_index, reason, path) from verdict.exc
         if strict:
             raise JsonlLineError(line_index, verdict.reason or "", path) from verdict.exc
+        # #1037: a warning names the file and the line, never the line's content —
+        # these files hold private text (the graveyard, story arcs), and the
+        # database path already keeps damaged text out of logs (#940/#428).
         if verdict.kind == "utf8":
             logger.warning(
-                "skipping malformed jsonl line %d in %s: invalid UTF-8 (%s) | content: %r",
+                "skipping malformed jsonl line %d in %s: invalid UTF-8 (%s)",
                 line_index,
                 path,
                 verdict.detail,
-                raw.encode("utf-8", "surrogateescape").decode("utf-8", "replace")[:201],
             )
         elif verdict.kind == "json":
             logger.warning(
-                "skipping malformed jsonl line %d in %s: %s | content: %r",
+                "skipping malformed jsonl line %d in %s: %s",
                 line_index,
                 path,
                 verdict.detail,
-                verdict.text[:201],
             )
         else:
             logger.warning(
-                "skipping non-dict jsonl line %d in %s (value type=%s) | content: %r",
+                "skipping non-dict jsonl line %d in %s (value type=%s)",
                 line_index,
                 path,
                 verdict.detail,
-                verdict.text[:201],
             )
 
 
-def iter_jsonl_skipping_corrupt(path: Path) -> Iterator[dict]:
+def iter_jsonl_skipping_corrupt(path: Path, *, on_unloadable: str = "raise") -> Iterator[dict]:
     """Yield parsed dict lines from ``path``, skipping malformed lines.
 
     Streaming variant — reads one line at a time off disk so memory
@@ -196,9 +214,8 @@ def iter_jsonl_skipping_corrupt(path: Path) -> Iterator[dict]:
     Per-line resilience: a single corrupt line never invalidates the
     lines around it, except a line the JSON parser cannot load (see
     :func:`_parse_lines`), which stops the read. Each skipped line emits a warning that includes
-    the line number, the file path, the parse exception, and a 200-
-    char preview of the bad content — enough for a human to find and
-    quarantine the line.
+    the line number, the file path, and the parse exception — never the
+    line's content (#1037: these files hold private text).
 
     Non-dict JSON (lists, scalars, null) is skipped because the JSONL
     contract every caller assumes is "one dict per line." Audit
@@ -209,4 +226,4 @@ def iter_jsonl_skipping_corrupt(path: Path) -> Iterator[dict]:
     if not path.exists():
         return
     with open(path, encoding="utf-8", errors="surrogateescape") as fh:
-        yield from _parse_lines(fh, path)
+        yield from _parse_lines(fh, path, on_unloadable=on_unloadable)
