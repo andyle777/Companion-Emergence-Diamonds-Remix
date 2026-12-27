@@ -108,7 +108,14 @@ def _refuse(*_args, **_kwargs):
 
 @pytest.mark.parametrize("save", [_add, _take_off])
 def test_a_pass2_queue_is_counted_as_lost_only_once_it_was_replaced(persona_dir: Path, monkeypatch, caplog, save) -> None:
-    """While the file can be neither read nor written it still holds its items, however often a save is tried."""
+    """While the file can be neither read nor written it still holds its items, however often a save is tried.
+
+    #929 supersedes this test's second half: a save whose read defaulted on
+    an I/O error no longer replaces the queue at all (that replacement was
+    what counted the items lost) — the save is refused, the file is left
+    untouched and nothing is counted, because the waiting items are still
+    in it. A genuinely corrupt file is still quarantined and replaced, and
+    counted lost then (see the damaged-file tests above)."""
     pass2_queue.enqueue(_PROBE, persona_dir=persona_dir)
     with monkeypatch.context() as held:
         held.setattr(json_io, "read_bytes_stat", _refuse)
@@ -121,8 +128,10 @@ def test_a_pass2_queue_is_counted_as_lost_only_once_it_was_replaced(persona_dir:
 
     with monkeypatch.context() as held:
         held.setattr(json_io, "read_bytes_stat", _refuse)
-        save(persona_dir)
-    assert log_throttle.counts_since_start() == {"pass2_queue:damaged_file": 1}
+        with pytest.raises(PermissionError):  # #929: refused, not replaced
+            save(persona_dir)
+    assert log_throttle.counts_since_start() == {}  # nothing counted lost: nothing was lost
+    assert pass2_queue.queue_length(persona_dir) == 1  # the item is still waiting in the file
 
 
 def test_a_full_pass2_queue_that_could_not_be_saved_has_dropped_nothing(persona_dir: Path, monkeypatch) -> None:
