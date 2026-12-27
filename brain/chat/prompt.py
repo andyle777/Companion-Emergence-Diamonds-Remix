@@ -324,6 +324,7 @@ def build_system_message(
             soul_hints=soul_hints,
             narrative_hints=narrative_hints,
             tool_prefix=tool_prefix,
+            model=_chat_model_id(persona_dir),
         )
     )
 
@@ -414,6 +415,7 @@ def build_static_system_message(persona_dir: Path, *, voice_md: str, tool_prefix
             soul_hints=(),
             narrative_hints=(),
             tool_prefix=tool_prefix,
+            model=_chat_model_id(persona_dir),
         )
     )
 
@@ -570,6 +572,25 @@ def build_volatile_context(
     parts.append(build_reply_frame(persona_name=persona_name, user_name=user_name or "the user", tool_prefix=tool_prefix))
 
     return "\n\n".join(parts)
+
+
+def _chat_model_id(persona_dir: Path) -> str | None:
+    """The interactive-chat model id for a claude-cli persona, else None (#416).
+
+    Fail-soft: any failure (non-Claude provider, unreadable config, tier
+    lookup error) returns None, and the monologue frame keeps its standard
+    wording — a prompt build must never crash on this gate.
+    """
+    try:
+        from brain.bridge.model_tier import TIER_INTERACTIVE_CHAT, model_for_tier
+        from brain.persona_config import PersonaConfig
+
+        cfg = PersonaConfig.load(persona_dir / "persona_config.json")
+        if cfg.provider != "claude-cli":
+            return None
+        return model_for_tier(TIER_INTERACTIVE_CHAT)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _load_user_name(persona_dir: Path) -> str | None:
