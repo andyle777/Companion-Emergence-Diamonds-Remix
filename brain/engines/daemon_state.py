@@ -68,9 +68,15 @@ def _truncate_at_sentence(text: str, max_chars: int) -> str:
         window.rfind("\n\n"),
     ]
     cut = max(candidates)
-    if cut <= 0:
-        # No sentence break in the window — fall back to hard slice with
-        # an ellipsis so the truncation is at least visible to the reader.
+    if cut < max_chars // 2:
+        # #520: a terminator this early (e.g. "A. " + a long unbroken run)
+        # would cut the summary to a couple of characters. Accept a sentence
+        # cut only when it keeps a reasonable share of the window (mirrors
+        # compaction._truncate_sentence); else prefer a word boundary in the
+        # back half, else the hard slice with an ellipsis.
+        space = window.rfind(" ")
+        if space >= max_chars // 2:
+            return window[:space].rstrip() + "…"
         return window.rstrip() + "…"
     # cut is the index of the punctuation; include the punctuation itself.
     return text[: cut + 1].rstrip()
@@ -368,8 +374,9 @@ def get_residue_context(state: DaemonState, *, now: datetime | None = None) -> s
             continue
         try:
             hours_ago = (now - entry.timestamp).total_seconds() / 3600.0
-            if hours_ago > _RESIDUE_WINDOW_HOURS:
+            if abs(hours_ago) > _RESIDUE_WINDOW_HOURS:  # that far ahead is from a clock that ran ahead: not recent either (#1025)
                 continue
+            hours_ago = max(0.0, hours_ago)
             label = key.replace("last_", "").replace("_", " ")
             summary = _truncate_at_sentence(entry.summary, _CONTEXT_SUMMARY_CHARS)
             lines.append(f'Previous {label} ({hours_ago:.0f}h ago): "{summary}"')
