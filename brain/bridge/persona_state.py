@@ -230,8 +230,9 @@ def _is_recovering(persona_dir: Path) -> bool:
     next clean shutdown clears it.
 
     Detection: walks ``active_conversations/`` and returns True if any
-    session-buffer dir's id is *not* in the live in-memory session
-    registry. Live chats are buffered in the same place but their ids
+    session-buffer file's id (``<session_id>.jsonl``; the legacy
+    ``<session_id>/turns.jsonl`` directory shape is also recognised) is
+    *not* in the live in-memory session registry. Live chats are buffered in the same place but their ids
     are tracked in ``brain.chat.session``; the difference is what tells
     us "this buffer is from a previous run, not the current one."
 
@@ -253,6 +254,15 @@ def _is_recovering(persona_dir: Path) -> bool:
             return False
         live_sids = {s.session_id for s in all_sessions()}
         for entry in ac_dir.iterdir():
+            # #513: buffers are FILES — active_conversations/<session_id>.jsonl
+            # (brain/ingest/buffer.py:list_active_sessions) — so the old
+            # directory/turns.jsonl walk never matched anything and this flag
+            # could never be True. The legacy directory shape is still
+            # recognised so an old on-disk layout keeps signalling recovery.
+            if entry.is_file() and entry.suffix == ".jsonl":
+                if entry.stem not in live_sids:
+                    return True
+                continue
             if not entry.is_dir():
                 continue
             if not (entry / "turns.jsonl").exists():
