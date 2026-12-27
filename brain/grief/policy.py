@@ -12,7 +12,7 @@ from __future__ import annotations
 DROP_SCALE: float = 7.0
 ARC_CLOSE_SCALE: float = 7.0
 RECALL_TOUCH_SCALE: float = 5.0
-RECENCY_LIVED_DAYS_HALF_LIFE: float = 14.0  # exp-decay denominator
+RECENCY_LIVED_DAYS_HALF_LIFE: float = 14.0  # half-life in lived-days: factor is 0.5 ** (days / this)
 
 # §4 — threshold + debounce
 THRESHOLD: float = 3.0
