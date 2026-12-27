@@ -402,9 +402,18 @@ def test_snapshot_retry_after_partial_failure_reenqueues_gated_candidates(tmp_pa
     Pass 1: item 1 (index 1) raises on enqueue; items 0 and 2 enqueue OK.
     Pass 2: all enqueue calls succeed.
 
-    Expected final state: 5 pending candidates — items 0 and 2 are
-    RE-enqueued (ingest-time dedup cannot see them, per the module note
-    above) alongside item 1's fresh, first-time enqueue.
+    Expected final state: 3 pending candidates — items 0 and 2 are seen by
+    ingest-time dedup against their own pending entries and are NOT
+    re-enqueued; only item 1, whose pass-1 enqueue actually failed, is
+    enqueued fresh.
+
+    RECONCILED (27 Dec 2026): this test originally pinned the pre-#306
+    behaviour — dedup blind to pending candidates, 5 final entries with
+    items 0/2 duplicated. #306 deliberately closed that blindness (a Pass-2
+    memory and a snapshot extraction of the same moment were committed
+    twice), so the retry now dedupes. The round-trip property this test
+    exists to prove is unchanged: a partial failure loses nothing and the
+    retry completes the set exactly once.
     """
     persona_dir = tmp_path / "p"
     persona_dir.mkdir()
@@ -463,20 +472,20 @@ def test_snapshot_retry_after_partial_failure_reenqueues_gated_candidates(tmp_pa
             )
 
         assert report2.committed == 0, "gated label never durably commits (#167)"
-        assert report2.enqueued == 3, "pass 2 re-attempts ALL 3 items (dedup can't see pending candidates)"
+        assert report2.enqueued == 1, "pass 2 enqueues only item 1 — items 0/2 dedupe against their pending entries (#306)"
         assert report2.commit_failures == 0, "pass 2 must have no commit failures"
-        assert report2.deduped == 0, "ingest-time cosine dedup cannot see not-yet-promoted candidates"
+        assert report2.deduped == 2, "ingest-time dedup sees this session's pending candidates since #306"
 
-        # Final assertion: 5 pending candidates — items 0 and 2 duplicated.
+        # Final assertion: 3 pending candidates — each item exactly once.
         all_queued = PendingQueue(persona_dir).read_recent("fact", limit=20)
         final_texts = [m.content for m in all_queued if m.content in texts]
-        assert len(final_texts) == 5, (
-            f"expected 5 pending entries (items 0/2 re-enqueued, item 1 fresh) — "
+        assert len(final_texts) == 3, (
+            f"expected 3 pending entries (items 0/2 deduped on retry, item 1 fresh) — "
             f"got {len(final_texts)}: {final_texts}"
         )
-        assert final_texts.count(texts[0]) == 2
+        assert final_texts.count(texts[0]) == 1
         assert final_texts.count(texts[1]) == 1
-        assert final_texts.count(texts[2]) == 2
+        assert final_texts.count(texts[2]) == 1
 
     finally:
         store.close()
