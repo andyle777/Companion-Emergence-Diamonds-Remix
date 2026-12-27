@@ -430,7 +430,11 @@ def test_build_tier_provider_reads_the_kind_strictly(tmp_path, monkeypatch) -> N
     def boom(path):
         raise OSError("transient")
 
-    monkeypatch.setattr(persona_config.PersonaConfig, "load", classmethod(lambda cls, path: boom(path)))
+    # #890: _provider_kind reads via load_with_anomaly (it needs the anomaly
+    # to tell a healed reset from a clean read), so the seam moved with it.
+    monkeypatch.setattr(
+        persona_config.PersonaConfig, "load_with_anomaly", classmethod(lambda cls, path: boom(path))
+    )
     with pytest.raises(OSError):
         build_tier_provider(persona_dir, TIER_BACKGROUND_CLASSIFIER)
 
