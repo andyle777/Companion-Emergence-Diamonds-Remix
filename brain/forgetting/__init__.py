@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +115,46 @@ def _load_migration_grace(persona_dir: Path) -> tuple[datetime | None, float]:
 
 
 _FORGETTING_PROGRESS_JOB = "forgetting"
+
+_FORGETTING_COMPLETION_JOB = "forgetting_pass_completion"
+
+
+def record_forgetting_pass_completion(
+    persona_dir: Path, *, now: datetime | None = None
+) -> None:
+    """Record that a forgetting pass COMPLETED at `now` (#885).
+
+    Kept in job_progress, beside the pass's own resume cursor: the cursor
+    only covers a pause DURING the pass, so without this record a caller
+    whose later stages paused (the maintenance job) re-ran the whole pass
+    minutes later, and its consecutive-low counters counted that as a
+    second pass toward deletion.
+    """
+    completed_at = (now or datetime.now(UTC)).isoformat()
+    job_progress.save_progress(persona_dir, _FORGETTING_COMPLETION_JOB, {"completed_at": completed_at})
+
+
+def forgetting_pass_completed_within(
+    persona_dir: Path, *, interval_s: float, now: datetime | None = None
+) -> bool:
+    """True when a forgetting pass completed less than `interval_s` ago (#885).
+
+    The spacing the LOST_PASS_COUNT guard assumes: two completed passes
+    closer together than the caller's own cadence interval are one pass
+    for counting purposes, so the caller skips re-running forgetting.
+    """
+    progress = job_progress.load_progress(persona_dir, _FORGETTING_COMPLETION_JOB)
+    raw = progress.get("completed_at") if isinstance(progress, dict) else None
+    if not isinstance(raw, str):
+        return False
+    try:
+        completed_at = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if completed_at.tzinfo is None:
+        completed_at = completed_at.replace(tzinfo=UTC)
+    current = now or datetime.now(UTC)
+    return 0.0 <= (current - completed_at).total_seconds() < interval_s
 
 
 def run_pass(
@@ -338,4 +378,13 @@ def run_pass(
     return summary
 
 
-__all__ = ["run_pass", "SoulExemptionsUnavailableError", "graveyard", "policy", "salience", "tombstone"]
+__all__ = [
+    "run_pass",
+    "SoulExemptionsUnavailableError",
+    "graveyard",
+    "policy",
+    "salience",
+    "tombstone",
+    "record_forgetting_pass_completion",
+    "forgetting_pass_completed_within",
+]
