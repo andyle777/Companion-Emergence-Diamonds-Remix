@@ -124,7 +124,8 @@ jobs:
       #
       # mutmut first runs the package's tests once on the unmutated copy and stops at the first failure
       # (it runs pytest with -x). Some tests cannot pass there: they read the text of brain/ (which holds
-      # mutmut's trampolines in the copy), depend on the repository layout, or look at what is imported
+      # mutmut's trampolines in the copy) — those carry the `source_inspecting` marker and are deselected
+      # up front via marker_expr (#882) — depend on the repository layout, or look at what is imported
       # (mutmut itself is in the process). When that first pass fails, the failing tests are listed in
       # report/excluded-tests.txt (the test mutmut reported, plus on the first retry every test that fails
       # in a plain full pass of the copy), deselected, and mutmut starts again; at most 6 retries (each
@@ -138,7 +139,7 @@ jobs:
           minutes="${MAX_MINUTES:-300}"
           if ! [[ "$minutes" =~ ^[0-9]+$ ]]; then echo "::error::max_minutes must be a number"; exit 1; fi
           mkdir -p report
-          marker_expr='not live and not requires_claude_cli and not integration and not requires_network'
+          marker_expr='not live and not requires_claude_cli and not integration and not requires_network and not source_inspecting'
           write_config() {
             printf '%s\n' \
               '[mutmut]' \
@@ -167,7 +168,10 @@ jobs:
           while true; do
             timeout "${minutes}m" .venv/bin/python -m mutmut run 2>&1 | tee mutmut-run.log
             rc=${PIPESTATUS[0]}
-            if [ "$rc" != 1 ] || ! grep -q "failed to collect stats" mutmut-run.log || [ "$attempt" -ge 6 ]; then break; fi
+            # #882: "Failed to run clean test" is the same first-pass failure as "failed to collect stats":
+            # mutmut's in-process second run makes the process-wide warn_throttled table log at DEBUG, so a
+            # throttle-dependent test fails only under mutmut. Both spellings enter the exclude-and-retry loop.
+            if [ "$rc" != 1 ] || ! grep -qE "failed to collect stats|Failed to run clean test" mutmut-run.log || [ "$attempt" -ge 6 ]; then break; fi
             attempt=$((attempt + 1))
             echo "First pass on the unmutated copy failed (attempt $attempt); collecting the tests that fail there."
             before="$(wc -l < report/excluded-tests.txt)"
