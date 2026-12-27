@@ -10,11 +10,19 @@ import {
 } from "./friendlyChatError";
 
 describe("friendlyChatError", () => {
-  it("maps provider_failed to actionable Claude guidance", () => {
+  it("maps provider_failed to a cause-neutral message, not Claude sign-in advice (#895)", () => {
     const out = friendlyChatError("provider_failed");
-    expect(out).toMatch(/Claude Code is installed/i);
-    expect(out).toMatch(/signed in/i);
+    expect(out).toMatch(/unexpected reason/i);
     expect(out).toMatch(/restart the bridge/i);
+    expect(out).not.toMatch(/Claude Code is installed/i);
+    expect(out).not.toMatch(/signed in/i);
+  });
+
+  it("maps storage_error to storage guidance, not Claude sign-in advice (#895)", () => {
+    const out = friendlyChatError("storage_error");
+    expect(out).toMatch(/local storage/i);
+    expect(out).toMatch(/disk/i);
+    expect(out).not.toMatch(/signed in/i);
   });
 
   it("maps auth_expired to a re-authorise instruction (#246)", () => {
@@ -67,9 +75,9 @@ describe("friendlyChatError", () => {
     expect(out).toContain("...");
   });
 
-  it("leaves auth_expired and provider_failed untouched", () => {
+  it("leaves auth_expired untouched and keeps provider_failed cause-neutral (#895)", () => {
     expect(friendlyChatError("auth_expired")).toMatch(/login has expired/i);
-    expect(friendlyChatError("provider_failed")).toMatch(/Claude Code is installed/i);
+    expect(friendlyChatError("provider_failed")).not.toMatch(/Claude Code is installed/i);
   });
 
   it("uses the picker wording when a just-applied model is refused", () => {
