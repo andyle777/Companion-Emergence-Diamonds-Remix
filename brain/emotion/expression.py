@@ -20,6 +20,7 @@ from typing import Any
 
 from brain.emotion.arousal import TIER_CHARGED, TIER_DORMANT, TIER_EDGE, TIER_HELD
 from brain.emotion.state import EmotionalState
+from brain.utils.clamp import clamp
 
 # 24 facial parameter names.
 _FACIAL_PARAMS: tuple[str, ...] = (
@@ -103,8 +104,8 @@ class ExpressionVector:
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    """Clamp value into [lo, hi]."""
-    return max(lo, min(hi, value))
+    """Clamp value into [lo, hi] (the shared clamp, #495: NaN reads as lo)."""
+    return clamp(value, lo, hi)
 
 
 def _baseline() -> tuple[dict[str, float], dict[str, float | str]]:
