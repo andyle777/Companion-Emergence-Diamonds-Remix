@@ -7,7 +7,6 @@ cadence (supervisor) + throttle (background_slot).
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +14,7 @@ from pathlib import Path
 from brain import prompt_strings
 from brain.engines._interests import InterestSet, close_interest, interests_lock, spawn_interest
 from brain.health.parse_failures import record_parse_failure
-from brain.utils.llm_output import extract_json_object
+from brain.utils.llm_output import loads_json_object
 from brain.utils.memory import list_conversation_memories
 
 logger = logging.getLogger(__name__)
@@ -71,9 +70,9 @@ def run_sweep_tick(
         prompt = seg[0] + listing + seg[1] + _lived_sample(store) + seg[2]
         raw = provider.generate(prompt, system=_SYSTEM)
         try:
-            data = json.loads(extract_json_object(raw))
-            if not isinstance(data, dict):
-                raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+            # loads_json_object whole-texts every parsed string (#1008): a lone
+            # surrogate in a proposed topic would otherwise be stored as-is.
+            data = loads_json_object(raw)
         except ValueError as exc:
             record_parse_failure(interests_path.parent, site="interest_sweep", raw=raw, error=str(exc))
             raise
@@ -82,6 +81,7 @@ def run_sweep_tick(
         # (pass 2's spawn, the heartbeat's bump) saved during the call is not overwritten by this save.
         with interests_lock(interests_path):
             interests = InterestSet.load(interests_path, default_path=default_interests_path)
+            before = interests
             for item in list(data.get("new", []))[:_CAP]:
                 topic = str(item.get("topic", "")).strip()
                 if not topic:
@@ -107,7 +107,10 @@ def run_sweep_tick(
                         updated.append(i)
                 interests = dataclasses.replace(interests, interests=tuple(updated))
 
-            if result["spawned"] or result["retired"]:
+            # #1036: save when the set changed, not only on a creation — a
+            # dormant interest bumped by spawn_interest returns created=False,
+            # and that added pull must not be discarded.
+            if result["spawned"] or result["retired"] or interests != before:
                 interests.save(interests_path)
     except Exception as exc:  # noqa: BLE001
         from brain.bridge.cli_throttle import ThrottleDeferred
