@@ -10,11 +10,10 @@ Spec: the 2026-05-19 grief design (§5), never committed and lost (#797).
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any
 
-from brain.grief import breadcrumb, policy
+from brain.grief import breadcrumb, policy, recall
 from brain.memory.store import MemoryStore
 
 _LOST_WINDOW_DAYS = 7
@@ -52,7 +51,7 @@ def _grave_rank(entry: dict, *, lived_age_hours_now: float) -> float:
     emotion = float(inputs.get("emotion") or 0.0)
     at_forget = float(entry.get("lived_age_hours_at_forgetting") or 0.0)
     lived_days_since = max(0.0, lived_age_hours_now - at_forget) / 24.0
-    recency = math.exp(-lived_days_since / policy.RECENCY_LIVED_DAYS_HALF_LIFE)
+    recency = recall.recency_factor(lived_days_since)
     return emotion * recency
 
 
@@ -103,7 +102,7 @@ def pick_top_closed_arc(*, arcs: list[dict], now_iso: str, lived_age_rate: float
             now_iso=now_iso,
             lived_age_rate=lived_age_rate,
         )
-        recency = math.exp(-lived_days / policy.RECENCY_LIVED_DAYS_HALF_LIFE)
+        recency = recall.recency_factor(lived_days)
         candidates.append((a, emotion_max * recency))
     if not candidates:
         return None
