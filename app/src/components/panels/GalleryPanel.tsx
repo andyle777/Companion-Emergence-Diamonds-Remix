@@ -1,14 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { PanelShell } from "../ui";
-import { getBridgeCredentials } from "../../bridge";
+import { fetchGalleryImages, getBridgeCredentials, type GalleryImageEntry } from "../../bridge";
 
 /** An individual image entry returned by GET /images. */
-interface ImageEntry {
-  sha: string;
-  ext: string;
-  first_seen_ts: string;
-  first_8_chars: string;
-}
+type ImageEntry = GalleryImageEntry;
 
 interface Props {
   persona: string;
@@ -54,13 +49,10 @@ export function GalleryPanel({ persona }: Props) {
 
     async function loadImages() {
       try {
-        const creds = await getBridgeCredentials(persona);
-        const headers: HeadersInit = creds.authToken
-          ? { Authorization: `Bearer ${creds.authToken}` }
-          : {};
-        const r = await fetch(`${creds.url}/images?limit=50`, { headers });
-        if (!r.ok) throw new Error(`/images ${r.status}`);
-        const data = (await r.json()) as ImageEntry[];
+        // #518: through bridgeFetch (via fetchGalleryImages) so a stale
+        // credential after a bridge restart is reset and retried, not
+        // surfaced as a load error until remount.
+        const data = await fetchGalleryImages(persona);
         if (!cancelled) setLoad({ kind: "ok", images: data });
       } catch (err) {
         if (!cancelled)
