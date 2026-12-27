@@ -31,9 +31,44 @@ from brain.mcp_server.tools import register_tools
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import MemoryStore
 
-__all__ = ["run_server", "register_tools"]
+__all__ = ["run_server", "register_tools", "_LazyStore"]
 
 logger = logging.getLogger(__name__)
+
+
+class _LazyStore:
+    """A store/hebbian proxy that opens the real object on first use (#987).
+
+    The claude CLI spawns a fresh MCP child per reply, and constructing
+    MemoryStore/HebbianMatrix (opening + migrating the SQLite DBs) up front
+    made every reply wait on that startup before the first model request.
+    The MCP initialize handshake and list_tools never touch the stores, so
+    they are now constructed lazily — on the first tool call that actually
+    dispatches — instead of before ``server.run`` answers the handshake.
+    ``close()`` on a never-opened proxy is a no-op.
+    """
+
+    def __init__(self, factory) -> None:
+        object.__setattr__(self, "_factory", factory)
+        object.__setattr__(self, "_real", None)
+
+    def _open(self):
+        real = object.__getattribute__(self, "_real")
+        if real is None:
+            real = object.__getattribute__(self, "_factory")()
+            object.__setattr__(self, "_real", real)
+        return real
+
+    def __getattr__(self, name: str):
+        return getattr(self._open(), name)
+
+    def __setattr__(self, name: str, value) -> None:
+        setattr(self._open(), name, value)
+
+    def close(self) -> None:
+        real = object.__getattribute__(self, "_real")
+        if real is not None:
+            real.close()
 
 
 def run_server(persona_dir: Path, *, tool_prefix: str = "") -> None:
@@ -59,8 +94,10 @@ async def _readable_lines() -> AsyncIterator[str]:
 async def _run(persona_dir: Path, tool_prefix: str = "") -> None:
     _load_vocabulary(persona_dir)
     server = Server("brain-tools")
-    store = MemoryStore(db_path=persona_dir / "memories.db")
-    hebbian = HebbianMatrix(db_path=persona_dir / "hebbian.db")
+    # #987: lazy — the DBs open on the first dispatched tool call, not before
+    # the initialize handshake (see _LazyStore).
+    store = _LazyStore(lambda: MemoryStore(db_path=persona_dir / "memories.db"))
+    hebbian = _LazyStore(lambda: HebbianMatrix(db_path=persona_dir / "hebbian.db"))
     try:
         register_tools(
             server, persona_dir=persona_dir, store=store, hebbian=hebbian, tool_prefix=tool_prefix
