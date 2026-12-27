@@ -419,13 +419,13 @@ def run_initiate_review_tick(
     D-reflection runs between the candidate-fetch and the three-prompt
     composition loop.  Empty queue → D is skipped entirely.  Each
     candidate's D decision determines whether it reaches composition
-    (promote) or draft_space.md (filter). The D-reflection gate itself is
-    ONE batched call (2-plan §4.1: indivisible) — ``should_pause`` (INC-10,
-    S14/S32) is checked only in the composition loop below, between
-    candidates (item unit = one candidate); saved progress is
-    ``initiate_candidates.jsonl`` itself (a promoted-and-composed candidate
-    is removed from it by ``_process_one_candidate``/its callees, so a
-    resumed pass never re-composes it).
+    (promote) or draft_space.md (filter). The D-reflection gate makes one
+    call per candidate (#829: no candidate is judged in view of another) —
+    ``should_pause`` (INC-10, S14/S32) is checked only in the composition
+    loop below, between candidates (item unit = one candidate); saved
+    progress is ``initiate_candidates.jsonl`` itself (a promoted-and-composed
+    candidate is removed from it by ``_process_one_candidate``/its callees,
+    so a resumed pass never re-composes it).
 
     Fault-isolated per candidate: an exception in one candidate's
     processing does not block the others.
@@ -506,81 +506,73 @@ def run_initiate_review_tick(
 
         from brain.bridge.cli_throttle import ThrottleDeferred
 
-        try:
-            result, dcall = reflection_run(candidates, deps=deps)
-        except ThrottleDeferred as exc:
-            # e.g. the provider's login is expired (ProviderAuthDeferred): a quiet defer,
-            # not a failure. Nothing is recorded and every candidate stays queued, so the
-            # 3-failure promote-all below is not reached; the cadence retries next tick.
-            logger.info("initiate review: D-reflection deferred: %s", exc)
-            return
-        # candidate_index is the number the candidate was shown under in D's user message ("[1]", "[2]", ...), counting
-        # from 1 (#841). The first decision for a candidate counts; one candidate gets one outcome.
-        decided: dict[str, DDecision] = {}
-        for d in result.decisions:
-            if not 1 <= d.candidate_index <= len(candidates):
-                logger.warning(
-                    "D returned out-of-range candidate_index=%d (queue len=%d); skipping decision",
-                    d.candidate_index,
-                    len(candidates),
-                )
-            elif candidates[d.candidate_index - 1].candidate_id in decided:
-                logger.warning(
-                    "D returned a second decision for candidate_index=%d; keeping the first", d.candidate_index
-                )
-            else:
-                decided[candidates[d.candidate_index - 1].candidate_id] = d
-        # A candidate without a decision is recorded too (`decision` null): its impulse did come up.
-        dcall.decisions = [
-            {
-                "candidate_id": c.candidate_id,
-                "source": c.source,
-                "source_id": c.source_id,
-                "decision": d.decision if d else None,
-                "confidence": d.confidence if d else None,
-                "reason": d.reason if d else None,
-            }
-            for c in candidates
-            for d in (decided.get(c.candidate_id),)
-        ]
-        append_d_call_row(persona_dir, dcall)
-
-        if not result.decisions and dcall.failure_type is not None:
-            # Failure-mode dispatch per spec §E.
-            if dcall.failure_type in ("timeout", "provider_error"):
-                # Walk d_call history newest-first to count consecutive failures.
-                # append_d_call_row was already called above, so the current dcall
-                # is included in read_recent_d_calls.  If we see 3 in a row,
-                # fall through to promote-all so candidates aren't stranded.
-                recent = list(read_recent_d_calls(persona_dir, window_hours=1, now=now))
-                consecutive_failures = 0
-                for r in reversed(recent):
-                    if r.failure_type in ("timeout", "provider_error"):
-                        consecutive_failures += 1
-                        if consecutive_failures >= 3:
-                            break
-                    else:
-                        break
-                if consecutive_failures >= 3:
-                    if cli_throttle.should_yield():  # #533 S20: chat began during D; compose nothing this tick
-                        return
-                    for c in candidates:
-                        _process_one_candidate(
-                            persona_dir,
-                            c,
-                            provider=provider,
-                            voice_template=voice_template,
-                            now=now,
-                            user_name=user_name,
-                            companion_name=companion_name,
-                            user_presence=user_presence,
-                        )
-                    return
-                # Fewer than 3 consecutive failures — passthrough retry.
+        # #829: D judges each candidate on its own — one call per candidate, so
+        # no candidate is ever in view of another when it is judged, and a
+        # candidate D does not cover is filtered (demoted to draft space),
+        # never promoted by default.
+        promote_ids: set[str] = set()
+        for c in candidates:
+            try:
+                result, dcall = reflection_run([c], deps=deps)
+            except ThrottleDeferred as exc:
+                # e.g. the provider's login is expired (ProviderAuthDeferred): a quiet defer,
+                # not a failure. Nothing is recorded for this candidate and every
+                # unjudged candidate stays queued, so the 3-failure promote below
+                # is not reached; the cadence retries next tick.
+                logger.info("initiate review: D-reflection deferred: %s", exc)
                 return
-            if dcall.failure_type == "rate_limit":
-                # Demote all to draft_space, remove from queue.
-                for c in candidates:
+            # candidate_index is the number the candidate was shown under in D's user message ("[1]"), counting
+            # from 1 (#841). The first decision for the candidate counts; one candidate gets one outcome.
+            decided_c: DDecision | None = None
+            for d in result.decisions:
+                if d.candidate_index != 1:
+                    logger.warning(
+                        "D returned out-of-range candidate_index=%d (single-candidate call); skipping decision",
+                        d.candidate_index,
+                    )
+                elif decided_c is not None:
+                    logger.warning("D returned a second decision for candidate_index=1; keeping the first")
+                else:
+                    decided_c = d
+            # A candidate without a decision is recorded too (`decision` null): its impulse did come up.
+            dcall.decisions = [
+                {
+                    "candidate_id": c.candidate_id,
+                    "source": c.source,
+                    "source_id": c.source_id,
+                    "decision": decided_c.decision if decided_c else None,
+                    "confidence": decided_c.confidence if decided_c else None,
+                    "reason": decided_c.reason if decided_c else None,
+                }
+            ]
+            append_d_call_row(persona_dir, dcall)
+
+            if not result.decisions and dcall.failure_type is not None:
+                # Failure-mode dispatch per spec §E, for this candidate alone.
+                if dcall.failure_type in ("timeout", "provider_error"):
+                    # Walk d_call history newest-first to count consecutive failures.
+                    # append_d_call_row was already called above, so the current dcall
+                    # is included in read_recent_d_calls.  If we see 3 in a row,
+                    # promote this candidate so it isn't stranded.
+                    recent = list(read_recent_d_calls(persona_dir, window_hours=1, now=now))
+                    consecutive_failures = 0
+                    for r in reversed(recent):
+                        if r.failure_type in ("timeout", "provider_error"):
+                            consecutive_failures += 1
+                            if consecutive_failures >= 3:
+                                break
+                        else:
+                            break
+                    if consecutive_failures >= 3:
+                        promote_ids.add(c.candidate_id)
+                        continue
+                    # Fewer than 3 consecutive failures — passthrough retry: this
+                    # candidate (and any unjudged ones after it) stays queued and
+                    # nothing composes this tick.
+                    return
+                if dcall.failure_type == "rate_limit":
+                    # Demote this candidate to draft_space, remove from queue; the
+                    # unjudged rest stay queued for a tick that can pay for them.
                     synthetic = DDecision(
                         candidate_index=0,
                         decision="filter",
@@ -589,22 +581,35 @@ def run_initiate_review_tick(
                     )
                     demote_to_draft_space(persona_dir, candidate=c, decision=synthetic, now=now)
                     remove_candidate(persona_dir, c.candidate_id)
-                return
-            if dcall.failure_type == "malformed_json":
-                # Promote all — fall through to composition loop below.
-                promote_ids = {c.candidate_id for c in candidates}
+                    return
+                # malformed_json or an unknown failure: D could not judge this
+                # candidate — filter it (#829), never promote-by-default.
+                synthetic = DDecision(
+                    candidate_index=0,
+                    decision="filter",
+                    reason="malformed — D could not judge this candidate",
+                    confidence="high",
+                )
+                demote_to_draft_space(persona_dir, candidate=c, decision=synthetic, now=now)
+                remove_candidate(persona_dir, c.candidate_id)
+                continue
+
+            if decided_c is not None and decided_c.decision == "filter":
+                demote_to_draft_space(persona_dir, candidate=c, decision=decided_c, now=now)
+                remove_candidate(persona_dir, c.candidate_id)
+            elif decided_c is not None:
+                promote_ids.add(c.candidate_id)
             else:
-                # Unknown failure type — promote all as safe default.
-                promote_ids = {c.candidate_id for c in candidates}
-        else:
-            promote_ids: set[str] = set()
-            for c in candidates:
-                d = decided.get(c.candidate_id)
-                if d is not None and d.decision == "filter":
-                    demote_to_draft_space(persona_dir, candidate=c, decision=d, now=now)
-                    remove_candidate(persona_dir, c.candidate_id)
-                else:  # promoted, or not covered by a D decision (safe default)
-                    promote_ids.add(c.candidate_id)
+                # D answered but did not cover this candidate: filter (#829),
+                # never promote-by-default.
+                synthetic = DDecision(
+                    candidate_index=0,
+                    decision="filter",
+                    reason="no_decision — D did not judge this candidate",
+                    confidence="high",
+                )
+                demote_to_draft_space(persona_dir, candidate=c, decision=synthetic, now=now)
+                remove_candidate(persona_dir, c.candidate_id)
 
         # --- Three-prompt composition loop (promoted candidates only) -------
         # Yield to active chat before any LLM composition work (471f519e): a chat that began during D stops composing,
