@@ -533,13 +533,16 @@ class JsonWalk:
     was valid, ``"missing"`` when none of the four files exists, ``"unreadable"`` when at least one exists and none is
     valid. ``signature`` is the ``(inode, mtime_ns, size)`` that ``file_ops.read_bytes_stat`` took with ``fstat`` on the
     descriptor it read, so it describes the bytes in ``data``, not a later ``stat`` that may describe a newer file; None when
-    no copy was valid.
+    no copy was valid. ``main_io_error`` is True when the MAIN file itself failed with an I/O error (as opposed to
+    damaged content): a caller for whom a backup is only an approximation of a good main — not a substitute for it —
+    can tell the two apart and refuse the fallback (#969).
     """
 
     data: Any
     source: Literal["main", "bak1", "bak2", "bak3"] | None
     problem: Literal["missing", "unreadable"] | None
     signature: tuple[int, int, int] | None
+    main_io_error: bool = False
 
 
 _WALK_SOURCES = ("main", "bak1", "bak2", "bak3")
@@ -564,6 +567,7 @@ def read_json_walk(
     """
     path = _as_path(path)
     found = False
+    main_io_error = False
     for source in _WALK_SOURCES:
         candidate = path if source == "main" else path.with_name(f"{path.name}.{source}")
         try:
@@ -572,6 +576,10 @@ def read_json_walk(
             continue
         except OSError as exc:
             found = True
+            if source == "main":
+                # An I/O fault is not damaged content (#969): record it so a caller can
+                # distinguish "main unreadable right now" from "main's bytes are bad".
+                main_io_error = True
             _report(candidate, "io", exc, "read-only walk: trying the next copy")
             continue
         found = True
@@ -580,8 +588,8 @@ def read_json_walk(
         except _BadContentError as bad:
             _report(candidate, bad.kind, bad.cause, "read-only walk: trying the next copy")
             continue
-        return JsonWalk(data, source, None, sig)
-    return JsonWalk(None, None, "unreadable" if found else "missing", None)
+        return JsonWalk(data, source, None, sig, main_io_error)
+    return JsonWalk(None, None, "unreadable" if found else "missing", None, main_io_error)
 
 
 def _install(path: Path, chosen_bak, chosen_fallback, expect, validate, detail: str):
@@ -917,21 +925,21 @@ def _check_jsonl_recover(recover: Recovery) -> None:
 
 
 def parse_jsonl(
-    data: bytes | str, *, source: Path | str = "<memory>", strict: bool = False
+    data: bytes | str, *, source: Path | str = "<memory>", strict: bool = False, on_unloadable: str = "raise"
 ) -> Iterator[dict]:
-    """Parse JSONL text or bytes already read: the one place bad lines are skipped (or, strict, raised); a line the JSON parser cannot load stops the read."""
+    """Parse JSONL text or bytes already read: the one place bad lines are skipped (or, strict, raised); a line the JSON parser cannot load stops the read unless the caller passes ``on_unloadable="skip"`` (#646)."""
     raw = data.encode("utf-8", "surrogateescape") if isinstance(data, str) else data
     src = _as_path(source)
     try:
-        yield from _stream(io.BytesIO(raw), src, strict)
+        yield from _stream(io.BytesIO(raw), src, strict, on_unloadable=on_unloadable)
     except _StrictLineError as exc:
         raise JsonFileError(exc.path, "line", exc.reason, exc.line) from exc
 
 
-def _stream(binary, source: Path, strict: bool, window: bool = False) -> Iterator[dict]:
+def _stream(binary, source: Path, strict: bool, window: bool = False, on_unloadable: str = "raise") -> Iterator[dict]:
     wrapper = io.TextIOWrapper(binary, encoding="utf-8-sig", errors="surrogateescape", newline="\n")
     try:
-        yield from _parse_lines(wrapper, source, strict=strict, window=window)
+        yield from _parse_lines(wrapper, source, strict=strict, window=window, on_unloadable=on_unloadable)
     except JsonlLineError as exc:
         raise _StrictLineError(source, exc.reason, exc.line) from exc
     finally:
@@ -947,7 +955,7 @@ class _StrictLineError(Exception):
 
 
 def iter_jsonl(
-    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT
+    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT, on_unloadable: str = "raise"
 ) -> Iterator[dict]:
     """Yield the dict records of a JSONL file (``.gz`` by suffix), skipping bad lines with a warning.
 
@@ -966,7 +974,7 @@ def iter_jsonl(
         return
     try:
         with opener as fh:
-            yield from _stream(fh, path, strict)
+            yield from _stream(fh, path, strict, on_unloadable=on_unloadable)
     except _StrictLineError as exc:
         raise JsonFileError(exc.path, "line", exc.reason, exc.line) from exc
     except _JSONL_IO_ERRORS as exc:
@@ -982,9 +990,9 @@ def _io_stop(path: Path, exc: BaseException, recover: Recovery) -> Iterator[dict
 
 
 def read_jsonl(
-    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT
+    path: Path, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT, on_unloadable: str = "raise"
 ) -> list[dict]:
-    return list(iter_jsonl(path, strict=strict, recover=recover))
+    return list(iter_jsonl(path, strict=strict, recover=recover, on_unloadable=on_unloadable))
 
 
 def iter_jsonl_raw(
@@ -1118,7 +1126,7 @@ def read_jsonl_from(path: Path | str, start_line: int = 0) -> JsonlRead:
 
 
 def read_jsonl_tail(
-    path: Path, n: int, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT
+    path: Path, n: int, *, strict: bool = False, recover: Recovery = Recovery.DEFAULT, on_unloadable: str = "raise"
 ) -> list[dict]:
     """The records on the last ``n`` non-blank lines, read backwards in byte chunks (bounded I/O).
 
@@ -1140,7 +1148,7 @@ def read_jsonl_tail(
     if n <= 0:
         return []
     if path.suffix == ".gz":
-        return list(deque(iter_jsonl(path, strict=strict, recover=recover), maxlen=n))
+        return list(deque(iter_jsonl(path, strict=strict, recover=recover, on_unloadable=on_unloadable), maxlen=n))
     try:
         lines = _tail_lines(path, n)
     except FileNotFoundError:
@@ -1151,7 +1159,7 @@ def read_jsonl_tail(
         _report(path, "io", exc, "returning no records")
         return []
     try:
-        return list(_stream(io.BytesIO(b"\n".join(lines)), path, strict, window=True))
+        return list(_stream(io.BytesIO(b"\n".join(lines)), path, strict, window=True, on_unloadable=on_unloadable))
     except _StrictLineError as exc:
         raise JsonFileError(exc.path, "line", exc.reason, exc.line) from exc
 
