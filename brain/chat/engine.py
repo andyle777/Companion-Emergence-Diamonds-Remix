@@ -416,7 +416,17 @@ def _respond_inner(
         if rel and rel not in image_rel_paths:
             image_rel_paths.append(rel)
     persistence_error = _persist_turn(
-        persona_dir, session.session_id, [*unwritten, *_reply_records(session.session_id, content, image_rel_paths)]
+        persona_dir,
+        session.session_id,
+        [
+            *unwritten,
+            *_reply_records(
+                session.session_id,
+                content,
+                image_rel_paths,
+                tool_summaries=_tool_use_summaries(invocations),
+            ),
+        ],
     )
     persistence_ok = persistence_error is None
     if unwritten and persistence_ok:
@@ -531,6 +541,13 @@ def _buffer_turns_to_messages(persona_dir: Path, turns: list[dict]) -> list[Chat
             role = "user"
         elif speaker == "assistant":
             role = "assistant"
+        elif speaker == "tool_use":
+            # #521: a compact record of a real tool action from an earlier
+            # turn, persisted by _reply_records. Replay it as an assistant
+            # line so the model can see what it actually DID — without it,
+            # the next turn showed only its tool-backed description with no
+            # record of the tool use, and it retracted and redid the action.
+            role = "assistant"
         elif speaker == "summary":
             # Persisted compaction block. Hoist to the HEAD as a system message
             # regardless of where it sits in the file, and emit at most one — so
@@ -576,7 +593,40 @@ def _unanswered_ts(persona_dir: Path, session_id: str, turns: list[dict], text: 
     return last["ts"]
 
 
-def _reply_records(session_id: str, assistant_text: str, image_rel_paths: list[str]) -> list[dict]:
+# #521: tools whose invocation is NOT a real-world action the persona could
+# retract/redo — the interior monologue capture and the capability reach.
+# Their records stay out of the replayed tool-use record.
+_NON_ACTION_TOOLS: frozenset[str] = frozenset({"record_monologue", "reach_for_capability"})
+
+
+def _tool_use_summaries(invocations: list[dict]) -> list[str]:
+    """#521: one compact line per real tool action this turn, for the buffer.
+
+    Built from the invocation records both provider paths produce (in-process
+    dispatch and Claude-CLI dispatched_invocations alike carry ``name`` and
+    ``result_summary``). These lines are persisted as ``speaker="tool_use"``
+    rows and replayed by ``_buffer_turns_to_messages`` so the next turn's
+    model sees that the action already happened.
+    """
+    out: list[str] = []
+    for inv in invocations:
+        if not isinstance(inv, dict):
+            continue
+        name = inv.get("name")
+        if not name or name in _NON_ACTION_TOOLS:
+            continue
+        summary = str(inv.get("result_summary") or inv.get("outcome") or "").strip()
+        line = f"[used {name}: {summary}]" if summary else f"[used {name}]"
+        out.append(line[:300])
+    return out
+
+
+def _reply_records(
+    session_id: str,
+    assistant_text: str,
+    image_rel_paths: list[str],
+    tool_summaries: list[str] | None = None,
+) -> list[dict]:
     """The rows a reply adds: one per image she opened, then the reply.
 
     ``image_rel_paths``: content-addressed rel_paths (``images/<sha>.<ext>``)
@@ -588,12 +638,22 @@ def _reply_records(session_id: str, assistant_text: str, image_rel_paths: list[s
     "image"), while memory formation (extract.py) still reads it — so a normal
     memory can bind to the image by content hash. The line text carries no
     em-dash / LLM-tell (persona-surface string rule).
+
+    ``tool_summaries`` (#521): compact tool-use lines (see
+    ``_tool_use_summaries``), written as ``speaker="tool_use"`` records
+    BEFORE the reply row, in the order the tools ran. Unlike "image" rows
+    these ARE replayed to the model (as assistant lines), so a tool action
+    is never invisible on the next turn.
     """
     images = [
         {"session_id": session_id, "speaker": "image", "text": f"[image opened, stored at {rel_path}]"}
         for rel_path in image_rel_paths
     ]
-    return [*images, {"session_id": session_id, "speaker": "assistant", "text": assistant_text}]
+    tool_rows = [
+        {"session_id": session_id, "speaker": "tool_use", "text": line}
+        for line in (tool_summaries or [])
+    ]
+    return [*images, *tool_rows, {"session_id": session_id, "speaker": "assistant", "text": assistant_text}]
 
 
 def _persist_turn(persona_dir: Path, session_id: str, records: list[dict]) -> str | None:
