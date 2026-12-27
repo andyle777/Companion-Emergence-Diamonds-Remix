@@ -27,6 +27,7 @@ from brain import prompt_strings
 from brain.health.json_io import append_text
 from brain.health.parse_failures import record_parse_failure
 from brain.initiate.d_call_schema import DCallRow, make_d_call_id
+from brain.initiate.part_of_day import part_of_day
 from brain.initiate.schemas import InitiateCandidate
 from brain.utils.llm_output import extract_json_object, whole_text
 
@@ -195,13 +196,8 @@ def build_user_message(
 
 
 def _part_of_day(hour: int) -> str:
-    if 5 <= hour < 12:
-        return "morning"
-    if 12 <= hour < 17:
-        return "afternoon"
-    if 17 <= hour < 21:
-        return "evening"
-    return "night"
+    # The shared vocabulary (#519): brain.initiate.part_of_day owns the boundaries.
+    return part_of_day(hour)
 
 
 class DTimeoutError(Exception):
