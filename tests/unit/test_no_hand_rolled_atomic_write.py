@@ -48,8 +48,10 @@ OS_FUNCS = {"replace", "rename", "renames"}
 # brain/migrator/install_swap.py (the first-install rename, the move aside, the rename in, and the put-back after a failed
 # rename in): 20 - 5 + 4. Plus one for the works merge, which renames the old data/works.db (and any sidecars) aside as
 # works.db.migrated (#606). Plus one for the protected-folder identities file, whose remember step moves a corrupt copy
-# aside before starting fresh (#704, S8).
-EXPECTED_MARKERS = 21
+# aside before starting fresh (#704, S8). Plus one for the pending queue's claim step (#508), which publishes the
+# finished, fsynced claim temp into place by rename (its write went through the shared writer), like the log
+# rotation's staging publish.
+EXPECTED_MARKERS = 22
 
 
 def flagged_calls(source: str, tree: ast.Module | None = None) -> list[tuple[int, int, str]]:
