@@ -47,6 +47,31 @@ STATUS_JSON="$(CLAUDE_CONFIG_DIR="$BRAIN_CFG" claude auth status 2>/dev/null || 
 
 if printf '%s' "$STATUS_JSON" | grep -q '"loggedIn": *true'; then
   printf 'ok' > "$MARKER"
+  # #544: a dedicated config dir alone still syncs the user's claude.ai
+  # account skills, plugins and connectors into the brain's spawns. Write
+  # the isolation keys into the brain dir's settings.json (merging with any
+  # keys already there). The brain also merges these when it resolves the
+  # config dir (brain/bridge/provider.py), so this is belt and braces.
+  SETTINGS="$BRAIN_CFG/settings.json"
+  python3 - "$SETTINGS" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as f:
+        settings = json.load(f)
+    if not isinstance(settings, dict):
+        settings = {}
+except (OSError, ValueError):
+    settings = {}
+settings.update({
+    "syncClaudeAiSkills": False,
+    "syncClaudeAiPlugins": False,
+    "disableClaudeAiConnectors": True,
+})
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(settings, f, indent=2)
+    f.write("\n")
+PYEOF
   echo "✅ Brain login verified. Marker written: $MARKER"
   echo "   Restart the bridge (or the app) so the daemon picks it up."
 else
