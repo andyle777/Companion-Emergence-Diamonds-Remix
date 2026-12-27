@@ -28,6 +28,7 @@ from brain.bridge.provider import LLMProvider, ProviderError
 from brain.creative.dna import load_creative_dna, save_creative_dna
 from brain.health.parse_failures import record_parse_failure
 from brain.memory.store import MemoryStore
+from brain.utils.llm_output import loads_json_object
 from brain.utils.memory import list_conversation_memories
 
 logger = logging.getLogger(__name__)
@@ -363,13 +364,10 @@ Return strict JSON ONLY (no prose, no markdown):
 
 def _parse_response(raw: str) -> dict[str, Any] | None:
     try:
-        text = raw.strip()
-        # Defensive: strip code-fence wrappers if present
-        if text.startswith("```"):
-            lines = text.split("\n")
-            text = "\n".join(lines[1:-1]) if lines[-1].startswith("```") else "\n".join(lines[1:])
-        data = json.loads(text)
-    except (json.JSONDecodeError, ValueError) as exc:
+        # The shared tolerant extractor: prose before a code fence (or around a bare
+        # object) is part of a normal model reply, not a parse failure (#490).
+        data = loads_json_object(raw)
+    except ValueError as exc:
         logger.warning("crystallize_creative_dna: parse failed: %s", exc)
         return None
     if not isinstance(data, dict):
