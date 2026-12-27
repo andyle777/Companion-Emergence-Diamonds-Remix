@@ -190,6 +190,24 @@ class PendingQueue:
                 break
         return out
 
+    def candidate_entries(self) -> list[dict]:
+        """Every candidate currently waiting: the queue file's entries plus the
+        unsettled entries of a claimed batch (the processing file). A lock-free
+        read that never raises — a damaged or unreadable file contributes
+        nothing. Used by the ingest dedupe stage (#306), which must see a
+        pending Pass-2 memory the committed-rows matrix cannot."""
+        rows: list[dict] = []
+        try:
+            rows.extend(self._unsettled_processing())
+        except Exception:  # noqa: BLE001 - a read fault must not break dedupe
+            pass
+        try:
+            if self.path.exists():
+                rows.extend(read_jsonl(self.path))
+        except Exception:  # noqa: BLE001
+            pass
+        return rows
+
     def _unsettled_processing(self) -> list[dict]:
         """The entries of the processing file that the settled file does not list. A lock-free read that never raises."""
         if not self.processing_path.exists():
@@ -363,10 +381,28 @@ class PendingQueue:
                 if queue_damaged:  # only damaged lines: kept aside above, so empty the file or the next tick keeps them again
                     write_jsonl(self.path, [], fsync=False)
                 return ClaimedBatch(self, [])
-            write_jsonl(self.processing_path, entries, nonfinite="null")  # durable BEFORE the queue is emptied
+        # #508: the processing file's write+fsync of a queue-sized payload used
+        # to run INSIDE the queue lock, so every enqueue (chat re-appraisals
+        # take the same lock) waited out the fsync. Write the durable copy to a
+        # temp path with the lock RELEASED, then take the lock only to swap it
+        # into place, reset the settled file and empty the queue — the #459
+        # crash order is preserved (the processing content is durable before
+        # the queue is emptied; a crash before the swap leaves the queue
+        # untouched and the temp file is overwritten by the next claim).
+        tmp_path = self.processing_path.with_name(self.processing_path.name + ".claimtmp")
+        write_jsonl(tmp_path, entries, nonfinite="null")
+        with file_lock(self.path):
+            file_ops.replace_file(tmp_path, self.processing_path)  # atomic-write: ok -- publishes the finished, fsynced claim temp by rename (its write went through the shared writer above), not a write
             write_jsonl(self.settled_path, [], fsync=False)
             if queued or queue_damaged:
-                write_jsonl(self.path, [], fsync=False)  # empty the data file (the lock sidecar is separate)
+                # Keep anything enqueued while the lock was released: appends
+                # only ever extend the snapshot this claim read.
+                current = read_jsonl(self.path) if self.path.exists() else []
+                if current[: len(queued)] == queued:
+                    extra = current[len(queued) :]
+                else:
+                    extra = [e for e in current if e not in queued]
+                write_jsonl(self.path, extra, fsync=False)  # empty the data file (the lock sidecar is separate)
         return ClaimedBatch(self, entries)
 
     def scale_up_small_making_candidates(self, store: MemoryStore) -> int:
