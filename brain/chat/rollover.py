@@ -327,8 +327,20 @@ def perform_rollover(
                 rewrite_session_atomic(persona_dir, new_sid, reseeded)
                 # Carry the old session's extraction cursor so already-extracted carried
                 # tail messages are NOT re-extracted while unextracted ones still are (C18).
+                # #1027: never carry a future-dated cursor (written while the clock ran
+                # ahead) into the successor — it would hide every turn written after the
+                # clock was corrected, in the new session too.
                 if old_cursor:
-                    write_cursor(persona_dir, new_sid, old_cursor)
+                    from brain.utils.time import lenient_utc, too_far_ahead
+
+                    cursor_dt = lenient_utc(old_cursor)
+                    if cursor_dt is not None and too_far_ahead(cursor_dt, now):
+                        logger.warning(
+                            "rollover: not carrying the future-dated cursor %s from session=%s into its successor",
+                            old_cursor, old_sid,
+                        )
+                    else:
+                        write_cursor(persona_dir, new_sid, old_cursor)
 
                 # Successor pointer goes down FIRST — under the lock — so from this
                 # instant any resolve OR persist of old_sid redirects to the successor
