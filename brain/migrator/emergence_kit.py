@@ -237,6 +237,14 @@ def _migrate_emergence_kit_locked(args: EmergenceKitMigrateArgs) -> MigrationRep
 
     if args.output_dir is not None:
         work_dir = args.output_dir
+        # #896: same guards as the OG migrator's --output path — never write
+        # into a persona folder or a folder a running bridge holds, and
+        # validate the input before touching the target.
+        from brain.migrator.cli import _refuse_output_if_in_use, _refuse_persona_dir_as_output
+
+        _refuse_persona_dir_as_output(work_dir)
+        _refuse_output_if_in_use(work_dir)
+        _read_emergence_kit_memories(args.input_dir)
         _ensure_clobber_safe(work_dir, args.force, kind="output directory")
         work_dir.mkdir(parents=True, exist_ok=True)
         finalise_target: Path | None = None
