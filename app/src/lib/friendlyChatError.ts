@@ -49,11 +49,23 @@ export function friendlyChatError(raw: string): string {
   if (rejected) {
     return modelRejectionMessage(rejected[1], "chat");
   }
-  if (/provider_failed/i.test(raw)) {
+  if (/storage_error/i.test(raw)) {
+    // #895: the local store failed (locked/corrupt database, full or failing
+    // disk) — nothing to do with the Claude sign-in.
     return (
-      "Your companion couldn't reach Claude. Make sure Claude Code is installed " +
-      "and you're signed in (run `claude` in a terminal once to sign in), then " +
-      "restart the bridge from the connection panel."
+      "Your companion's local storage hit a problem (a locked or damaged " +
+      "database, or a full disk). Check the disk has free space, then restart " +
+      "the bridge from the connection panel."
+    );
+  }
+  if (/provider_failed/i.test(raw)) {
+    // #895: cause-neutral fallback. Sign-in advice belongs only to the
+    // auth_expired / CLI paths above; an unrecognised failure (a rate limit,
+    // an Ollama failure, a provider outage) is not evidence Claude is the
+    // problem.
+    return (
+      "That reply failed for an unexpected reason. Try again in a moment; if " +
+      "it keeps failing, restart the bridge from the connection panel."
     );
   }
   return raw;
