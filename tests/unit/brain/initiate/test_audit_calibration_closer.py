@@ -39,10 +39,43 @@ Tick = Callable[..., None]
 def tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tick:
     """Run one real review tick in which the gate answers with `decisions`; only the model calls are canned."""
 
-    def run(*decisions: tuple[int, str], at: datetime = _NOW, decision: str = "send_quiet", raw: str | None = None) -> None:
-        items = [{"candidate_index": i, "decision": d, "reason": "because", "confidence": "high"} for i, d in decisions]
-        reply = raw if raw is not None else json.dumps({"decisions": items, "tick_note": None})
-        gate = SimpleNamespace(generate=lambda *_a, **_k: run.calls.append("gate") or reply)
+    def run(
+        *decisions: tuple[int, str],
+        at: datetime = _NOW,
+        decision: str = "send_quiet",
+        raw: str | None = None,
+        replies: list[str] | None = None,
+    ) -> None:
+        # #829: D is called once per candidate, so the gate answers per call:
+        # the reply for the candidate shown as (i) in the old batched call is
+        # now the i-th call's own reply, its decision under candidate_index 1.
+        # `replies` gives the per-call replies verbatim; `raw` answers every call.
+        by_index: dict[int, str] = {}
+        for i, d in decisions:
+            by_index.setdefault(i, d)
+        queue: list[str] = list(replies) if replies is not None else [
+            json.dumps(
+                {
+                    "decisions": (
+                        [{"candidate_index": 1, "decision": by_index[i], "reason": "because", "confidence": "high"}]
+                        if i in by_index
+                        else []
+                    ),
+                    "tick_note": None,
+                }
+            )
+            for i in range(1, max(by_index, default=0) + 1)
+        ]
+
+        def _generate(*_a: object, **_k: object) -> str:
+            run.calls.append("gate")
+            if raw is not None:
+                return raw
+            if len(queue) > 1:
+                return queue.pop(0)
+            return queue[0] if queue else json.dumps({"decisions": [], "tick_note": None})
+
+        gate = SimpleNamespace(generate=_generate)
         monkeypatch.setattr("brain.bridge.model_tier.build_tier_provider", lambda *_a, **_k: gate)
         monkeypatch.setattr("brain.initiate.review.compose_subject", lambda *_a, **_k: run.calls.append("compose") or "subject")
         monkeypatch.setattr("brain.initiate.review.compose_tone", lambda *_a, **_k: "hello")
@@ -186,10 +219,21 @@ def test_an_impulse_held_back_before_a_week_away_still_counts(tmp_path: Path, ti
 
 def test_only_the_decisions_that_were_followed_are_recorded(tmp_path: Path, tick: Tick) -> None:
     first, second = _emit(tmp_path, "d1"), _emit(tmp_path, "d2")
-    tick((1, "filter"), (1, "promote"), (7, "filter"), decision="hold")  # a repeat, a number that is not there, none for d2
-    (call,) = read_recent_d_calls(tmp_path, window_hours=1, now=_NOW)
-    assert [(d["candidate_id"], d["decision"]) for d in call.decisions] == [(first, "filter"), (second, None)]
-    assert [r.candidate_id for r in read_recent_audit(tmp_path, window_hours=1, now=_NOW)] == [second]
+    # #829: one call per candidate. d1's reply carries a repeat and a number
+    # that is not there (the first decision counts, the rest are skipped);
+    # d2's reply carries no decision for it at all.
+    item = lambda d: {"candidate_index": 1, "decision": d, "reason": "because", "confidence": "high"}  # noqa: E731
+    reply1 = json.dumps({"decisions": [item("filter"), item("promote"), {**item("filter"), "candidate_index": 7}], "tick_note": None})
+    reply2 = json.dumps({"decisions": [], "tick_note": None})
+    tick(replies=[reply1, reply2], decision="hold")
+    calls = read_recent_d_calls(tmp_path, window_hours=1, now=_NOW)
+    assert [(d["candidate_id"], d["decision"]) for call in calls for d in call.decisions] == [
+        (first, "filter"),
+        (second, None),
+    ]
+    # Neither was followed through: d1 was filtered, and a candidate D does not
+    # cover is filtered too (#829), never promoted by default.
+    assert [r.candidate_id for r in read_recent_audit(tmp_path, window_hours=1, now=_NOW)] == []
 
 
 def test_a_row_from_before_this_and_a_damaged_one_are_read(tmp_path: Path, tick: Tick) -> None:
@@ -216,6 +260,57 @@ def test_the_gate_is_shown_its_track_record(tmp_path: Path, tick: Tick) -> None:
     assert "1 reached dismissed" in block
     assert "1 stayed silent in draft" in block
     assert "0 reached replied_explicit" in block
+
+
+@pytest.mark.parametrize("silence", ["acknowledged_unclear", "unanswered"])
+def test_a_reply_after_the_message_was_closed_counts_as_a_reply(tmp_path: Path, tick: Tick, silence: str) -> None:
+    """#999: it counts once, as the reply, and is then closed for good."""
+    _emit(tmp_path, "d1")
+    tick((1, "promote"))
+    _answer(tmp_path, silence, _NOW + timedelta(hours=1))
+    log = tmp_path / "d_calibration.jsonl"
+    for minutes in (0, 15, 30):  # the message is looked at each time, and written down once
+        tick(at=_NOW + timedelta(hours=2, minutes=minutes))
+    assert [r.promoted_to_state for r in _closed(tmp_path)] == [silence]
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1
+
+    replied = _NOW + timedelta(hours=3)
+    _answer(tmp_path, "replied_explicit", replied)
+    _answer(tmp_path, "read", replied + timedelta(minutes=1))  # the app can say this after an answer
+    for hours in (4, 5):
+        tick(at=_NOW + timedelta(hours=hours))
+    assert [(r.promoted_to_state, r.ts_closed) for r in _closed(tmp_path)] == [("replied_explicit", replied.isoformat())]
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 2
+    block = build_calibration_block(tmp_path, user_name="Sam")
+    assert "1 reached replied_explicit" in block
+    assert f"0 reached {silence}" in block
+
+
+def test_read_recent_calibration_rows_gives_one_row_per_message(tmp_path: Path, tick: Tick) -> None:
+    """The number of rows asked for counts messages, so one closed twice does not push out the one before it."""
+    held = _emit(tmp_path, "d1")
+    tick((1, "filter"))
+    sent = _emit(tmp_path, "d2", _NOW + timedelta(hours=49))
+    tick((1, "promote"), at=_NOW + timedelta(hours=49))
+    for hours, state in ((50, "unanswered"), (51, "replied_explicit")):
+        _answer(tmp_path, state, _NOW + timedelta(hours=hours))
+        tick(at=_NOW + timedelta(hours=hours))
+    for limit in (2, 3):
+        rows = [(r.candidate_id, r.promoted_to_state) for r in read_recent_calibration_rows(tmp_path, limit=limit)]
+        assert rows == [(sent, "replied_explicit"), (held, None)]
+
+
+@pytest.mark.parametrize("steps", [None, [None, "read", 5]], ids=["none", "no objects"])
+def test_a_message_with_damaged_steps_counts_as_it_stands_and_stops_nothing(tmp_path: Path, tick: Tick, steps: object) -> None:
+    _emit(tmp_path, "d1")
+    _emit(tmp_path, "d2")
+    tick((1, "promote"), (2, "filter"))
+    log = tmp_path / "initiate_audit.jsonl"
+    row = json.loads(log.read_text(encoding="utf-8"))
+    row["delivery"] = {"current_state": "unanswered", "state_transitions": steps}
+    log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    run_calibration_closer_tick(tmp_path, now=_NOW + timedelta(hours=49))
+    assert [(r.decision, r.promoted_to_state) for r in _closed(tmp_path)] == [("filter", None), ("promote", "unanswered")]
 
 
 def test_a_waiting_impulse_with_a_damaged_time_stops_nothing(tmp_path: Path, tick: Tick) -> None:
