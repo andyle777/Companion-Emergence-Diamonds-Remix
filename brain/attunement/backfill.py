@@ -151,19 +151,28 @@ def _save_state(persona_dir: Path, state) -> None:  # state: BackfillState
 
 
 def _read_buffer_turns(persona_dir: Path) -> list[BufferTurn]:
-    """Collect all user-role turns from active_conversations/*.jsonl, sorted by ts."""
+    """Collect all user turns from active_conversations/*.jsonl, sorted by ts.
+
+    Buffer rows are the production shape written by `brain.ingest.buffer`
+    (`{session_id, speaker, text, ts}`) — there is no role/content/id on a
+    real row (#512: reading those keys dropped every real turn, so the
+    backfill never reached its minimum and never started). Summary and
+    image rows are not user turns and are skipped by the speaker check.
+    A turn's id is derived from its session + ts, the identity a buffer
+    row actually carries.
+    """
     convs = persona_dir / "active_conversations"
     if not convs.exists():
         return []
     rows: list[tuple[str, BufferTurn]] = []
     for jsonl_file in sorted(convs.glob("*.jsonl")):
         for row in iter_jsonl(jsonl_file, recover=Recovery.RAISE):
-            if row.get("role") != "user":
+            if row.get("speaker") != "user":
                 continue
-            tid = str(row.get("id") or row.get("ts") or "")
-            content = str(row.get("content") or "")
+            content = str(row.get("text") or "")
             ts = str(row.get("ts") or "")
-            if tid and content:
+            tid = f"{row.get('session_id') or ''}:{ts}"
+            if ts and content:
                 rows.append((ts, BufferTurn(id=tid, content=content)))
     rows.sort(key=lambda r: r[0])
     return [t for _, t in rows]
