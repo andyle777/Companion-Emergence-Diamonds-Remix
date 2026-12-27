@@ -19,10 +19,10 @@ def _make_buffer_file(persona_dir: Path, n_turns: int) -> None:
     lines = []
     for i in range(n_turns):
         lines.append(json.dumps({
-            "id": f"m-{i}",
-            "role": "user",
+            "session_id": "main",
+            "speaker": "user",
             "ts": f"2026-05-{(i % 28) + 1:02d}T12:00:00Z",
-            "content": f"this is message number {i} in the conversation",
+            "text": f"this is message number {i} in the conversation",
         }))
     out.write_text("\n".join(lines) + "\n")
 
