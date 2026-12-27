@@ -30,6 +30,15 @@ const { getBridgeCredentials } = vi.hoisted(() => ({
 
 vi.mock("../../bridge", () => ({
   getBridgeCredentials,
+  // #518: the panel now loads through bridge.ts's fetchGalleryImages
+  // (bridgeFetch, with stale-credential recovery). The mock performs the
+  // same GET the real helper makes, so the fetch stub below still drives it.
+  fetchGalleryImages: async (persona: string, limit = 50) => {
+    const creds = await getBridgeCredentials(persona);
+    const r = await fetch(`${creds.url}/images?limit=${limit}`);
+    if (!r.ok) throw new Error(`/images ${r.status}`);
+    return r.json();
+  },
 }));
 
 // ── helpers ────────────────────────────────────────────────────────
