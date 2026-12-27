@@ -100,9 +100,11 @@ def test_c1_image_path_persists_in_durable_buffer(persona_dir: Path):
     assert len(image_rows) == 1
     assert re.search(_IMAGE_LINE_RE, image_rows[0]["text"])
     assert _REL in image_rows[0]["text"]
-    # ordering: user -> image -> assistant
+    # ordering: user -> image -> assistant (#521 adds the read_file tool_use
+    # record between the image row and the reply — the image row's position
+    # relative to user/assistant is unchanged)
     speakers = [t.get("speaker") for t in turns]
-    assert speakers == ["user", "image", "assistant"]
+    assert speakers == ["user", "image", "tool_use", "assistant"]
 
 
 def test_c7_persisted_image_line_has_no_claudism(persona_dir: Path):
