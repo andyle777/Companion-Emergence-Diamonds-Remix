@@ -75,7 +75,7 @@ def read_growth_log(path: Path, *, limit: int | None = None) -> list[GrowthLogEv
     `iter_jsonl`; well-formed lines around them still parse.
     """
     events: list[GrowthLogEvent] = []
-    for data in iter_jsonl(path, recover=Recovery.RAISE):
+    for data in iter_jsonl(path, recover=Recovery.RAISE, on_unloadable="skip"):
         try:
             events.append(_event_from_dict(data))
         except (KeyError, TypeError, ValueError) as exc:
