@@ -377,25 +377,33 @@ def _run_locked(
             candidates.append((entry, Memory.from_dict(entry)))
         except (KeyError, ValueError, TypeError):
             logger.warning("consolidation gate: dropping unparseable candidate")
+            _record_drop(persona_dir, entry.get("id") or entry.get("memory_id"), "unparseable")
             claim.settle(entry)  # a deliberate drop (#432), not a failure
 
     # --- Pass 1: exact-dup + (scoped) salience; cluster is implicit per-candidate.
     survivors: list[tuple[dict, Memory]] = []
-    # Seen texts, keyed by normalized text and merge type: a repeat is a repeat only of a memory this candidate may match (#619).
-    seen_norm: set[tuple[str, str]] = set()
+    # Seen texts, keyed by normalized text and merge type, valued by the first candidate's id: a repeat is a repeat
+    # only of a memory this candidate may match (#619), and the drop record names that first candidate (#432).
+    seen_norm: dict[tuple[str, str], str] = {}
     ended = False
     for entry, cand in candidates:
         try:
             norm = _normalize(cand.content)
             may_match = matchable_types(cand.memory_type)
             own_key = (norm, merge_type(cand.memory_type))
-            if norm and any((norm, merge_type(t)) in seen_norm for t in may_match):  # within-batch exact repeat
+            matched_within = next(
+                (seen_norm[(norm, merge_type(t))] for t in may_match if (norm, merge_type(t)) in seen_norm), None
+            )
+            if norm and matched_within is not None:  # within-batch exact repeat
                 result.exact_dropped += 1
+                _record_drop(persona_dir, cand.id, "exact_duplicate_within_batch", matched_within)
                 claim.settle(entry)
                 continue
             if norm and _has_exact_existing(store, cand.content, norm, memory_types=may_match):
                 result.exact_dropped += 1
-                seen_norm.add(own_key)
+                seen_norm.setdefault(own_key, cand.id)
+                matched = _find_exact_existing(store, cand.content, norm, memory_types=may_match)
+                _record_drop(persona_dir, cand.id, "exact_duplicate_existing", matched.id if matched else None)
                 claim.settle(entry)
                 continue
             if (
@@ -404,10 +412,11 @@ def _run_locked(
                 and float(cand.importance) < salience_floor
             ):
                 result.salience_dropped += 1
+                _record_drop(persona_dir, cand.id, "salience_floor")
                 claim.settle(entry)
                 continue
             if norm:
-                seen_norm.add(own_key)
+                seen_norm.setdefault(own_key, cand.id)
             survivors.append((entry, cand))
         except Exception as exc:  # noqa: BLE001 — settled per item; never ends the loop with items undone
             if _settle_failed_item(store, pending, persona_dir, claim, entry, cand, "pass1", exc, result):
@@ -579,7 +588,30 @@ def _settle_failed_item_inner(
             existing = probe[1]
     scope = "item" if existing is not None else settle_scope(exc, store)
     if scope == "item":
-        _quarantine(persona_dir, entry, stage, exc, existing)
+        try:
+            _quarantine(persona_dir, entry, stage, exc, existing)
+        except Exception as quarantine_exc:  # noqa: BLE001 — #510: a failed quarantine write must not block the queue head
+            # The quarantine file cannot be written: keep the entry aside in the pending queue's
+            # damaged file instead, settle it and let the rest of the batch proceed. If THAT write
+            # also fails, re-raise — the outer handler leaves the entry unsettled for the next run.
+            append_jsonl(
+                pending.damaged_path,
+                {
+                    "damaged_at": datetime.now(UTC).isoformat(),
+                    "stage": stage,
+                    "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+                    "quarantine_error": f"{type(quarantine_exc).__name__}: {str(quarantine_exc)[:500]}",
+                    "entry": {k: v for k, v in entry.items() if k != "_claim_id"},
+                },
+                nonfinite="null",
+            )
+            logger.error(
+                "consolidation gate: %s could not be quarantined (%s: %s); kept aside in %s instead",
+                label, type(quarantine_exc).__name__, str(quarantine_exc)[:200], pending.damaged_path.name,
+            )
+            result.quarantined += 1
+            claim.settle(entry)
+            return False
         logger.error(
             "consolidation gate: %s quarantined (%s: %s)", label, type(exc).__name__, str(exc)[:200], exc_info=exc
         )
@@ -650,6 +682,18 @@ def _has_exact_existing(store: MemoryStore, content: str, norm: str, *, memory_t
     except ValueError:
         return False
     return any(_normalize(h.content) == norm for h in hits)
+
+
+def _find_exact_existing(store: MemoryStore, content: str, norm: str, *, memory_types: frozenset[str]) -> Memory | None:
+    """The existing row `_has_exact_existing` matched, or None — the drop record names it (#432)."""
+    snippet = content.strip()[:200]
+    if not snippet:
+        return None
+    try:
+        hits = store.search_text(snippet, active_only=True, limit=20, bump=False, memory_types=memory_types)
+    except ValueError:
+        return None
+    return next((h for h in hits if _normalize(h.content) == norm), None)
 
 
 def _related_existing(
@@ -1123,6 +1167,37 @@ def _archive_preimage(persona_dir: Path, target: Memory, source_id: str, candida
     append_jsonl(path, rec, nonfinite="null")
 
 
+def _record_drop(
+    persona_dir: Path,
+    dropped_id: str | None,
+    reason: str,
+    matched_existing_id: str | None = None,
+) -> None:
+    """Append a ``consolidation_drop`` record for a deliberately dropped candidate to the
+    consolidation archive (#432).
+
+    A drop writes no memories.db row and (unlike a merge) no archive preimage, so without
+    this record the candidate's id vanishes: a soul candidate queued under that id
+    (``brain/soul/candidates.py`` reads this archive for redirects) has nothing to follow.
+    The record names the dropped candidate, why it was dropped, and — for exact/duplicate
+    drops — the existing memory it matched. Fail-soft: a drop already decided must not
+    turn into a failed item because the record could not be written.
+    """
+    if not dropped_id:
+        return
+    rec = {
+        "archived_at": datetime.now(UTC).isoformat(),
+        "reason": "consolidation_drop",
+        "drop_reason": reason,
+        "dropped_candidate_id": dropped_id,
+        "matched_existing_id": matched_existing_id,
+    }
+    try:
+        append_jsonl(persona_dir / _ARCHIVE_FILENAME, rec, nonfinite="null")
+    except Exception:  # noqa: BLE001 — the drop stands; only its trace is lost
+        logger.warning("consolidation gate: could not record the drop of candidate id=%s", dropped_id, exc_info=True)
+
+
 def _dispatch(
     store: MemoryStore,
     pending: PendingQueue,
@@ -1138,6 +1213,7 @@ def _dispatch(
 
     if verdict == "duplicate":
         result.duplicates += 1  # discard: candidate was already removed by drain()
+        _record_drop(persona_dir, cand.id, "duplicate_verdict", decision.target_id)
         return
 
     # Names the judge found in the candidate text: every verdict except
@@ -1145,9 +1221,10 @@ def _dispatch(
     # repeat on the re-judged tick harmless). Fail-soft, before the verdict acts.
     _admit_extracted_names(persona_dir, decision.names, list_source="gate", label="gate judge")
 
-    if verdict == "merge":
-        # A merge verdict's read of its target is a maintenance read, not an access: bump=False, like every other internal read here.
-        target = store.get(decision.target_id, bump=False) if decision.target_id else None
+    target: Memory | None = None
+    if verdict in ("merge", "correction", "continuation") and decision.target_id:
+        # A target verdict's read of its target is a maintenance read, not an access: bump=False, like every other internal read here.
+        target = store.get(decision.target_id, bump=False)
         if target is None or target.state == "fading":
             # Target missing or mid-fade: defer — re-enqueue for the next tick
             # rather than lose the candidate or clobber a concurrent fade.
@@ -1159,13 +1236,19 @@ def _dispatch(
             # into a memory of another type (#619): store the candidate as its own row through the promote path below, with
             # its own content, and write no archive line (nothing is merged).
             logger.info(
-                "consolidation gate: merge verdict named a %s target for a %s candidate; storing it as a new row",
+                "consolidation gate: %s verdict named a %s target for a %s candidate; storing it as a new row",
+                verdict,
                 target.memory_type,
                 cand.memory_type,
             )
             verdict = "new"
 
     if verdict == "merge":
+        if target is None:
+            # No usable target id at all (absent, or cleaned to None by _clean_decision): defer, as a missing target does.
+            pending.enqueue(cand, source="gate-deferred")
+            result.deferred += 1
+            return
         _archive_preimage(persona_dir, target, cand.id, cand.memory_type)
         merged = decision.merged_content
         if not merged:
@@ -1211,9 +1294,34 @@ def _dispatch(
         result.merged += 1
         return
 
-    # promote (distinct / new / correction / continuation) → real memories.db row
-    if verdict == "correction" and decision.target_id:
-        cand.metadata = {**cand.metadata, "correction_of": decision.target_id}
+    if verdict in ("correction", "continuation") and decision.target_id:
+        # #723: the verdict acts ON the target row — a correction replaces its content in
+        # place (store.update re-embeds the changed content via its _reembed_or_clear
+        # path), a continuation appends the candidate's text to it via the loss-free
+        # _fold. Neither creates a second row: the wrong (or partial) version must not
+        # stay in recall alongside the new one. `target` was resolved above (present,
+        # not fading, of a matchable type); a targetless verdict falls to promote below.
+        try:
+            if verdict == "correction":
+                store.update(target.id, content=cand.content)
+            else:
+                folded = _fold(target.content, cand.content)
+                if folded != target.content:
+                    store.update(target.id, content=folded)
+        except KeyError:
+            # Target hard-deleted between the read and the write: defer the candidate.
+            pending.enqueue(cand, source="gate-deferred")
+            result.deferred += 1
+            return
+        result.committed_ids.append(target.id)
+        _tag_feelingless_soft(store, emotion_tagger, target.id, verdict)
+        if verdict == "correction":
+            result.corrections += 1
+        else:
+            result.continuations += 1
+        return
+
+    # promote (distinct / new, or a correction/continuation that named no usable target) → real memories.db row
     store.create(cand)
     result.committed_ids.append(cand.id)
     # F1 #259 F3: embed-on-write at the pending-queue -> committed-memory
