@@ -36,7 +36,7 @@ from brain.memory.store import Memory, MemoryStore
 from brain.search.base import WebSearcher
 from brain.utils.emotion import format_emotion_summary
 from brain.utils.file_lock import file_lock
-from brain.utils.llm_output import extract_json_object
+from brain.utils.llm_output import loads_json_object
 from brain.utils.memory import days_since_human
 from brain.utils.spline import monotone_spline
 from brain.utils.time import iso_utc, parse_iso_utc
@@ -120,7 +120,7 @@ def _compute_topic_overlap_via_haiku(
         logger.warning("topic_overlap haiku call failed (%s); returning 0.0", exc)
         return 0.0
     try:
-        score = float(json.loads(extract_json_object(raw))["score"])
+        score = float(loads_json_object(raw)["score"])
     except (ValueError, KeyError, TypeError) as exc:
         record_parse_failure(persona_dir, site="research_topic_overlap", raw=raw, error=str(exc))
         return 0.0
@@ -536,7 +536,9 @@ class ResearchEngine:
             logger.warning("research select failed (%s); mechanical fallback", exc)
             return eligible[0], ""
         try:
-            data = json.loads(extract_json_object(raw))
+            # loads_json_object whole-texts every parsed string (#1008): a lone
+            # surrogate in the model's "why" would otherwise be stored as-is.
+            data = loads_json_object(raw)
             why = str(data.get("why", "")).strip()[:280]
             choice = data.get("choice")
             if choice is None:
