@@ -21,6 +21,7 @@ from brain.felt_time.state import FeltTimeState
 from brain.memory import memory_utils
 from brain.memory.hebbian import HebbianMatrix
 from brain.memory.store import Memory, MemoryStore
+from brain.utils.clamp import clamp
 
 if TYPE_CHECKING:
     from brain.emotion.engine import EmotionEngine
@@ -37,6 +38,7 @@ DEFAULT_WEIGHTS: dict[str, float] = {
 _EMOTION_DENOMINATOR = 10.0
 _HEBBIAN_DENOMINATOR = 20.0
 _RECALL_DENOMINATOR = 10.0
+_RECALL_LIVED_HOURS_HORIZON = 2160.0  # 90 lived-days — the recall term's own decay horizon (#549)
 _FRESHNESS_LIVED_HOURS_HORIZON = 2160.0  # 90 lived-days — soft landing past the 30-day recency grace
 
 # v0.0.33 Track 3 — peak blend. The FIELD never decays; its salience
@@ -58,7 +60,8 @@ class SalienceInputs:
 
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    return max(lo, min(hi, x))
+    # The shared clamp (#495): NaN reads as lo, never hi.
+    return clamp(x, lo, hi)
 
 
 def _emotion_input(memory: Memory, eng: EmotionEngine | None) -> float:
@@ -82,8 +85,31 @@ def _hebbian_input(memory: Memory, hebbian: HebbianMatrix) -> float:
     return _clamp(float(count) / _HEBBIAN_DENOMINATOR)
 
 
-def _recall_input(memory: Memory) -> float:
-    return _clamp(float(memory.recall_count) / _RECALL_DENOMINATOR)
+def _recall_input(memory: Memory, felt_time_state: FeltTimeState | None) -> float:
+    """Recall reinforcement, decayed by lived time since the last access (#549).
+
+    `recall_count` is a lifetime tally — nothing ever decrements it — so on
+    its own the term never faded: at importance >= 1.25 the effective fade
+    threshold falls to the recall arm's maximum contribution (0.20) and a
+    memory recalled ~10 times could never fade. The term is therefore
+    time-based: the tally is discounted linearly over
+    _RECALL_LIVED_HOURS_HORIZON lived-hours since the last access (creation
+    when never accessed), the same anchor freshness uses. A full access
+    (which sets last_accessed_at) resets the timer; snippet showings only
+    raise the tally — they deliberately do not move the anchor (see
+    MemoryStore.bump_recall). Cold-start cases (no usable lived time) treat
+    the tally as fresh, as freshness does.
+    """
+    base = _clamp(float(memory.recall_count) / _RECALL_DENOMINATOR)
+    if base <= 0.0:
+        return 0.0
+    anchor = memory.last_accessed_at or memory.created_at
+    if anchor is None:
+        return base
+    lived = _lived_hours_since(anchor, felt_time_state)
+    if lived is None:
+        return base
+    return base * (1.0 - _clamp(lived / _RECALL_LIVED_HOURS_HORIZON))
 
 
 def _soul_input(memory: Memory, soul_linked_ids: Iterable[str]) -> float:
@@ -180,7 +206,7 @@ def score(
     inputs = SalienceInputs(
         emotion=max(_emotion_input(memory, eng), _peak_input(memory, felt_time_state)),
         hebbian=_hebbian_input(memory, hebbian),
-        recall=_recall_input(memory),
+        recall=_recall_input(memory, felt_time_state),
         soul=_soul_input(memory, soul_linked_ids),
         freshness=_freshness_input(memory, felt_time_state),
     )
@@ -208,7 +234,7 @@ def compute_inputs(
     return SalienceInputs(
         emotion=max(_emotion_input(memory, eng), _peak_input(memory, felt_time_state)),
         hebbian=_hebbian_input(memory, hebbian),
-        recall=_recall_input(memory),
+        recall=_recall_input(memory, felt_time_state),
         soul=_soul_input(memory, soul_linked_ids),
         freshness=_freshness_input(memory, felt_time_state),
     )
