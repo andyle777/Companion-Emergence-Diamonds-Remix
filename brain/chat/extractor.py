@@ -482,6 +482,7 @@ def _apply_interest_candidate(candidate: InterestCandidate, persona_dir: Path) -
     # one locked step so a change another writer saved meanwhile is not lost.
     with interests_lock(interests_path):
         interests = InterestSet.load(interests_path, default_path=default_path)
+        before = interests
         interests, created = spawn_interest(
             interests,
             topic=candidate.topic,
@@ -490,7 +491,10 @@ def _apply_interest_candidate(candidate: InterestCandidate, persona_dir: Path) -
             origin="conversation",
             now=now,
         )
-        if created:
+        # #1036: save when the set changed, not only when a new interest was
+        # created — spawn_interest bumps a matching dormant interest's pull
+        # and returns created=False, and that bump must not be discarded.
+        if created or interests != before:
             interests.save(interests_path)
     if created:
         state["count"] = int(state.get("count", 0)) + 1
