@@ -159,20 +159,30 @@ def _d_rows(persona) -> list[dict]:
 def test_a_parsed_reply_filters_and_promotes_the_candidates_its_bracket_numbers_name(tmp_path, monkeypatch) -> None:
     from brain.initiate.emit import read_candidates
 
-    persona, ids, composed = _tick(tmp_path, monkeypatch, _Gate(_decisions((1, "filter"), (2, "promote"), (3, "filter"))))
+    # #829: one D call per candidate — each candidate is shown alone as [1],
+    # and its own call's reply decides it.
+    gate = _Gate(_decisions((1, "filter")), _decisions((1, "promote")), _decisions((1, "filter")))
+    persona, ids, composed = _tick(tmp_path, monkeypatch, gate)
     draft = (persona / "draft_space.md").read_text(encoding="utf-8")
     assert ids[0] in draft and ids[2] in draft and ids[1] not in draft
     assert composed == [ids[1]]
     assert [c.candidate_id for c in read_candidates(persona)] == [ids[1]]  # the two filtered ones left the queue
-    (row,) = _d_rows(persona)
-    assert (row["failure_type"], row["promoted_out"], row["filtered_out"]) == (None, 1, 2)
+    rows = _d_rows(persona)
+    assert [(r["failure_type"], r["promoted_out"], r["filtered_out"]) for r in rows] == [
+        (None, 0, 1),
+        (None, 1, 0),
+        (None, 0, 1),
+    ]
 
 
-def test_an_index_past_the_last_candidate_is_skipped_and_the_uncovered_candidate_is_promoted(tmp_path, monkeypatch, caplog) -> None:
-    persona, ids, composed = _tick(tmp_path, monkeypatch, _Gate(_decisions((1, "filter"), (2, "promote"), (4, "filter"))))
+def test_an_index_past_the_last_candidate_is_skipped_and_the_uncovered_candidate_is_filtered(tmp_path, monkeypatch, caplog) -> None:
+    # #829: a candidate whose only decision names an index that is not there
+    # is covered by nothing — it is filtered, never promoted by default.
+    gate = _Gate(_decisions((1, "filter")), _decisions((1, "promote")), _decisions((4, "filter")))
+    persona, ids, composed = _tick(tmp_path, monkeypatch, gate)
     draft = (persona / "draft_space.md").read_text(encoding="utf-8")
-    assert ids[0] in draft and ids[1] not in draft and ids[2] not in draft
-    assert sorted(composed) == sorted([ids[1], ids[2]])  # candidate 3 was covered by nothing
+    assert ids[0] in draft and ids[1] not in draft and ids[2] in draft
+    assert composed == [ids[1]]
     assert "out-of-range candidate_index=4" in caplog.text
 
 
@@ -195,11 +205,13 @@ def test_a_badly_shaped_reply_takes_the_malformed_path_and_keeps_the_raw_reply(t
 
     bad = json.dumps({"decisions": [{"candidate_index": None, "decision": "filter", "reason": "x", "confidence": "high"}]})
     persona, ids, composed = _tick(tmp_path, monkeypatch, _Gate(bad), n=2)  # both attempts get the bad reply
-    (row,) = _d_rows(persona)
-    assert row["failure_type"] == "malformed_json"
-    assert sorted(composed) == sorted(ids)  # promote all, as before
+    rows = _d_rows(persona)
+    assert [r["failure_type"] for r in rows] == ["malformed_json", "malformed_json"]  # one row per candidate (#829)
+    assert composed == []  # #829: an unparseable decision filters the candidate, never promotes it
+    draft = (persona / "draft_space.md").read_text(encoding="utf-8")
+    assert all(i in draft for i in ids)
     sites = [json.loads(line)["site"] for line in (persona / "parse_failures.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert sites == ["d_reflection_haiku", "d_reflection_sonnet"]  # #427: the raw reply is kept for each attempt
+    assert sites == ["d_reflection_haiku", "d_reflection_sonnet"] * 2  # #427: the raw reply is kept for each attempt
 
 
 # --- the calibration block (S9) -------------------------------------------------------------------------------------
