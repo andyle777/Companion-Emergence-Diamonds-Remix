@@ -6,7 +6,8 @@ Everything lives under ``<persona_dir>/state/`` (``paths.state_dir``); no code o
 * ``emotion_state.json`` (+ ``.bak1``-``.bak3``): the averages, the weights and a 30-day snapshot per emotion, and the
   persona's one switch-over time, ``switch_over_at`` (the only record that the persona was switched over; there is no separate
   switch file: ``switch_over_state`` reads "switched" off a loaded state), and ``rows_through``, the highest ``memories``
-  rowid the engine has seen (``EngineState.rows_through``; null when none). Written with
+  rowid the engine has seen (``EngineState.rows_through``; null when none), and ``climax_reset_pending``, the deferred
+  climax reset a threshold-reaching commit owes the next fold (``EngineState.climax_reset_pending``; #567). Written with
   ``write_json(backups=3, indent=None)``. Read through ``json_io.read_json_walk``, the read-only walk with the validator
   below: a read never heals, quarantines, rotates or rewrites anything, and says which copy it loaded. ``read_state`` reads
   fresh objects (what a drain mutates); ``StateCache`` keeps the parsed state for readers by a stat key.
@@ -940,6 +941,8 @@ def state_from_json(data: dict, *, label: str = "state") -> EngineState:
         queue_line=_queue_line_from(data, label),
         switch_over_at=optional("switch_over_at"),
         rows_through=_rows_through_from(data, label),
+        # A missing or non-true value reads as no reset owed (#567), as with the other lenient fields.
+        climax_reset_pending=data.get("climax_reset_pending") is True,
     )
 
 
@@ -985,6 +988,7 @@ def state_to_json(state: EngineState) -> dict:
         "switch_over_at": _optional_iso(state.switch_over_at, "switch_over_at"),
         "queue_line": state.queue_line,
         "rows_through": state.rows_through,
+        "climax_reset_pending": state.climax_reset_pending,
         "repeats": {
             memory_id: {"first_at": _iso(entry.first_at, "first_at"), "count": entry.count}
             for memory_id, entry in state.repeats.items()
@@ -1039,6 +1043,19 @@ def read_state(persona_dir: Path) -> LoadedState:
         )
     if walk.problem is not None:
         return LoadedState(None, None, None, walk.problem)
+    if walk.source != "main" and walk.main_io_error:
+        # #969: the main file was not damaged — it could not be READ (an I/O fault that outlasted the shared
+        # read's own retries). Replaying a backup here would replace a good main with an approximation and save
+        # that as the state, so the load reports "unreadable" instead: the engine skips the pass and keeps the
+        # queue, exactly as when no copy is readable. Only damaged main CONTENT earns the backup replay below.
+        count_throttled(
+            logger,
+            f"engine_files:main-io:{path}",
+            logging.ERROR,
+            "emotion state %s could not be read (I/O error); not falling back to a backup copy",
+            path,
+        )
+        return LoadedState(None, None, None, "unreadable")
     if walk.source != "main":
         count_throttled(
             logger,
