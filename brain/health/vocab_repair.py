@@ -251,10 +251,16 @@ def _write_and_return(persona_dir: Path, *, repaired: int, described: int) -> Re
 
 
 def _is_placeholder(entry: dict) -> bool:
-    """The entry still carries the placeholder description (so no one has described it since)."""
-    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
+    """The entry still carries a placeholder description (so no one has described it since).
 
-    return entry.get("description") == PLACEHOLDER_DESCRIPTION
+    Two placeholder dialects exist: the reconstruct stub and the OG migrator's
+    (#868). Both mean "not yet described"; matching only the first left every
+    migrated placeholder undescribed forever.
+    """
+    from brain.health.reconstruct import PLACEHOLDER_DESCRIPTION
+    from brain.migrator.og_vocabulary import MIGRATED_PLACEHOLDER_DESCRIPTION
+
+    return entry.get("description") in (PLACEHOLDER_DESCRIPTION, MIGRATED_PLACEHOLDER_DESCRIPTION)
 
 
 def _is_old_stub(entry: dict) -> bool:
@@ -318,6 +324,17 @@ def _describe_stubs(
     # F2: wrap each batch in a
     # background slot so interactive chat is never displaced.
     from brain.bridge import cli_throttle as _cli_throttle  # noqa: PLC0415
+
+    # #868: a described entry should also carry the standard fields both
+    # placeholder writers use (category persona_extension, decay 14.0). Read
+    # the current entries once so the describe write can fill whichever of
+    # those fields an entry is missing.
+    _current = _read_vocabulary_with_entries(vocab_path)
+    entries_by_key: dict[str, dict] = {}
+    if _current is not None:
+        for _e in _current.get("emotions", []):
+            if isinstance(_e, dict) and isinstance(_e.get("name"), str):
+                entries_by_key[canonical_name(_e["name"])] = _e
 
     # Batch into groups of _DESCRIBE_BATCH
     for batch_start in range(0, len(stub_names), _DESCRIBE_BATCH):
@@ -387,7 +404,14 @@ def _describe_stubs(
             for name in batch:
                 desc = reply_by_key.get(canonical_name(name))
                 if isinstance(desc, str) and desc.strip():
-                    changes[name] = {"description": desc.strip()}
+                    change: dict = {"description": desc.strip()}
+                    current = entries_by_key.get(canonical_name(name)) or {}
+                    if not current.get("category"):
+                        change["category"] = "persona_extension"
+                    decay = current.get("decay_half_life_days")
+                    if not (isinstance(decay, (int, float)) and not isinstance(decay, bool) and decay > 0):
+                        change["decay_half_life_days"] = _REPAIRED_DECAY_DAYS
+                    changes[name] = change
             patched = 0
             if changes:
                 results = vocabulary_file.replace_fields(vocab_path, changes, only_if=_is_placeholder)
