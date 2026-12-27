@@ -2541,6 +2541,7 @@ def test_result_carries_the_rerank_timed_measurements() -> None:
     assert result.peak_growth_bytes == 4096.0
 
 
+@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
 def test_ac11_normalize_against_anchors_has_no_bare_numeric_literal() -> None:
     """AC11 (mechanical, AST-level): the mechanism function contains NO
     numeric literal at all — `k` is derived from the named `P` / `K_MIN` /
