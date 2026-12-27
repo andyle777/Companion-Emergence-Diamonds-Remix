@@ -82,7 +82,7 @@ def _keyword_words(query: str, persona_dir: Path | None) -> frozenset[str]:
     protection, so a paragraph holding only a listed name is kept). A paragraph
     with none of these words is dropped, exactly the words the keyword side of
     this call would search."""
-    words = [m.group().lower() for m in re.finditer(r"[A-Za-z0-9]+", query)]
+    words = [m.group().lower() for m in re.finditer(r"[^\W_]+", query)]
     kept, _short = split_by_raw_query_floor(words)
     names = names_in(persona_dir, query)
     return frozenset(kept) | {word for name in names for word in name.split()}
