@@ -162,6 +162,8 @@ _HARD_BREACH_RESET = "stranger"
 def _bounded_stage(current: str, proposed: str) -> str:
     """Promotion moves up at most one stage; a downward proposal moves down at
     most one stage. (Hard breach is handled separately → reset to stranger.)"""
+    if current not in STAGES:
+        current = "stranger"  # #971: a corrupted/unknown stage reads as stranger
     if proposed not in STAGES:
         return current
     ci, pi = STAGES.index(current), STAGES.index(proposed)
@@ -306,7 +308,10 @@ def run_relationship_reflection(
             _log_rejection(persona_dir=persona_dir, peer_id=peer_id,
                            rejected_quote=quote, now=now)
     proposed = str(data.get("proposed_stage", state.stage))
-    pi, ci = (STAGES.index(proposed) if proposed in STAGES else -1), STAGES.index(state.stage)
+    pi, ci = (
+        (STAGES.index(proposed) if proposed in STAGES else -1),
+        (STAGES.index(state.stage) if state.stage in STAGES else 0),  # #971: unknown stage = stranger
+    )
     # promotion requires ≥1 grounded evidence; regression does not
     if pi > ci and not grounded:
         proposed = state.stage  # refuse ungrounded promotion (no volume-alone)
@@ -328,7 +333,7 @@ def run_relationship_reflection(
         try:
             hold_count = int(regression_signal.get("hold_count", 0))
             if hold_count >= _HOLD_REGRESS_THRESHOLD:
-                ci2 = STAGES.index(state.stage)
+                ci2 = STAGES.index(state.stage) if state.stage in STAGES else 0
                 if ci2 > 0:
                     state.stage = STAGES[ci2 - 1]
         except Exception:  # noqa: BLE001 — fail-soft
