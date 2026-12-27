@@ -668,9 +668,10 @@ class EmotionEngine:
                         self._switch_over_at.isoformat(),
                     )
                     state.switch_over_at = self._switch_over_at
-                # Recovery first (sfa S40). Known risk (RD7): the walk skips a main file with an I/O fault that outlasts the
-                # shared read's own retries, and loads `.bak1`. That runs this recovery, which gives a close approximation of the
-                # state, not the state: a longer hold or a real disk error can replace a good main with a replayed one.
+                # Recovery first (sfa S40). This recovery runs only when the main file's CONTENT is damaged: a main
+                # file that could not be read at all (an I/O fault, the old RD7 risk) is reported "unreadable" by
+                # `engine_files.read_state` (#969) and never reaches here, so a transient fault cannot replace a
+                # good main with this recovery's close approximation of it.
                 try:
                     queue_read = engine_files.read_queue(persona, from_line=0)
                     skip_ids = engine_rebuild.catch_up(
