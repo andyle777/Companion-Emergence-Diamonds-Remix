@@ -132,7 +132,14 @@ export default function App() {
       <PersonaPicker
         personas={phase.personas}
         onPick={async (name) => {
-          await writeAppConfig({ ...config!, selected_persona: name });
+          try {
+            await writeAppConfig({ ...config!, selected_persona: name });
+          } catch (e) {
+            // #181: the pick could not be persisted — it will be asked
+            // again next launch. Still start the chosen persona now rather
+            // than stranding the user on the picker.
+            console.error("[App] could not save the selected persona:", e);
+          }
           setPhase({ kind: "loading" });
           await startPersona(name);
         }}
@@ -395,6 +402,7 @@ interface ReadyProps {
 function Ready({ config, setConfig, persona }: ReadyProps) {
   const [state, setState] = useState<PersonaState | null>(null);
   const [stateError, setStateError] = useState<string | null>(null);
+  const [configError, setConfigError] = useState<string | null>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
   // Ids of pending writes the user has just acted on — optimistically hidden
   // until the next /persona/state poll drops them server-side. Also disables
@@ -534,10 +542,29 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
     void setAlwaysOnTop(config.always_on_top);
   }, [config.always_on_top]);
 
-  function updateConfig(patch: Partial<AppConfig>) {
+  async function updateConfig(patch: Partial<AppConfig>) {
+    const previous = config;
     const next = { ...config, ...patch };
     setConfig(next);
-    void writeAppConfig(next);
+    try {
+      await writeAppConfig(next);
+      // Confirm the persisted state matches what the UI now shows (#181).
+      const persisted = await readAppConfig();
+      if (
+        persisted.always_on_top !== next.always_on_top ||
+        persisted.reduced_motion !== next.reduced_motion ||
+        persisted.selected_persona !== next.selected_persona
+      ) {
+        throw new Error("saved settings do not match the file on disk");
+      }
+      setConfigError(null);
+    } catch (e) {
+      // Roll the toggle back to the value that is actually on disk and say
+      // so — the old fire-and-forget write left the UI showing a change
+      // that a restart would silently undo (#181).
+      setConfig(previous);
+      setConfigError(`Could not save that setting: ${errString(e)}`);
+    }
   }
 
   return (
@@ -552,6 +579,26 @@ function Ready({ config, setConfig, persona }: ReadyProps) {
       }}
     >
       <GlobalStatusDot mode={state?.mode ?? "live"} stateError={stateError} />
+      {configError && (
+        <div
+          role="alert"
+          style={{
+            position: "fixed",
+            left: 12,
+            bottom: 12,
+            zIndex: 50,
+            maxWidth: 320,
+            fontSize: "11.5px",
+            color: "var(--text)",
+            background: "var(--surface, rgba(0,0,0,0.75))",
+            border: "1px solid var(--hairline)",
+            borderRadius: 10,
+            padding: "8px 10px",
+          }}
+        >
+          {configError}
+        </div>
+      )}
       {/* #456 (review S9): the stop display and the hard-exit offer of any restart, wherever the user is */}
       <StopProgress persona={persona} currentMode={state?.mode ?? "live"} floating />
       <LeftPanel
