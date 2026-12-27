@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.health.json_io import Recovery, iter_jsonl, write_jsonl
+from brain.ingest.soul_queue import normalize_candidate_status
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,9 @@ def _transform(og: dict[str, Any]) -> dict[str, Any]:
         "importance": importance,
         "session_id": og.get("session_id"),
         "queued_at": og.get("queued_at", ""),
-        "status": og.get("status", "pending"),
+        # OG "pending" (and a missing status) is the current queue's "auto_pending":
+        # written as "pending" the row is invisible to every reviewer and lister (#516).
+        "status": normalize_candidate_status(og.get("status")),
     }
 
     decided_at = og.get("decided_at")
