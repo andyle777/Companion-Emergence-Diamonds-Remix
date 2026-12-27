@@ -26,6 +26,17 @@ vi.mock("../bridge", () => ({
   })),
   acceptVoiceEdit: vi.fn(async () => ({ ok: true })),
   rejectVoiceEdit: vi.fn(async () => ({ ok: true })),
+  // #518: ChatPanel now posts receipts through bridge.ts's sendInitiateState
+  // (bridgeFetch, with stale-credential recovery). The mock performs the
+  // same POST the real helper makes, so the tests below still assert on the
+  // global fetch the receipt produces.
+  sendInitiateState: vi.fn(async (_persona: string, auditId: string, newState: string) => {
+    await fetch("http://127.0.0.1:50000/initiate/state", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+      body: JSON.stringify({ audit_id: auditId, new_state: newState }),
+    });
+  }),
 }));
 
 // bridgeEvents opens a real WebSocket from its own module. Stub it so
