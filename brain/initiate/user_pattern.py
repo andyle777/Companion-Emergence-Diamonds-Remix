@@ -129,8 +129,17 @@ def _compute_ignore_streak(persona_dir: Path) -> int:
 
 
 def _read_ignore_streak_window(persona_dir: Path, n: int) -> list[dict]:
-    """Read the most recent n rows, extended backward as needed so a
-    send-ts-tied cluster straddling the n-row cutoff is never split.
+    """Read the tail window holding the most recent n SENT rows, extended
+    backward as needed so a send-ts-tied cluster straddling the cutoff is
+    never split.
+
+    Only send decisions count toward n (#1026): the streak walk skips every
+    other decision, but a window counted in raw rows could be filled
+    entirely by held-back decisions after the last send — thousands of
+    them left the window with no sent row at all, and the bounded path
+    reported a "saturated count" of 0 for a streak that was really longer.
+    The read pages backwards (a doubling tail read) until it holds n sent
+    rows or the whole file has been read.
 
     `run_initiate_review_tick` (cap_per_tick=3 default) routinely stamps
     several same-tick candidates with an identical `ts`, so a naive
@@ -142,12 +151,19 @@ def _read_ignore_streak_window(persona_dir: Path, n: int) -> list[dict]:
     included closes that gap by construction.
     """
     path = persona_dir / _COLD_START_STREAK_AUDIT_FILENAME
-    rows = read_jsonl_tail(path, n + _TIE_MARGIN, recover=Recovery.RAISE)
-    if len(rows) <= n:
-        return rows  # whole read fits inside the nominal window; no tie risk
+    total = n + _TIE_MARGIN
+    while True:
+        rows = read_jsonl_tail(path, total, recover=Recovery.RAISE)
+        sent_idx = [i for i, r in enumerate(rows) if r.get("decision") in _SEND_DECISIONS]
+        if len(sent_idx) > n or len(rows) < total:
+            break  # enough sent rows held, or the whole file has been read
+        total *= 2  # a full tail with too few sent rows: page further back (#1026)
+    if len(sent_idx) <= n:
+        return rows  # the whole readable tail holds at most n sent rows; no cutoff, no tie risk
     # rows are in original file order (oldest first); the naive cutoff would
-    # keep only rows[-n:]. Extend the start index backward while the
-    # boundary row's ts matches the row just before it (a tied cluster).
+    # keep only rows from the n-th-from-last sent row on. Extend the start
+    # index backward while the boundary row's ts matches the row just before
+    # it (a tied cluster).
     #
     # Tolerant `.get("ts")` access (round-1 red-team MINOR finding): a row
     # missing "ts" at the boundary must be skipped gracefully here, exactly
@@ -157,8 +173,8 @@ def _read_ignore_streak_window(persona_dir: Path, n: int) -> list[dict]:
     # boundary_ts can't be a genuine tie (the oracle never tie-groups a
     # ts-less row with anything), so the extension is skipped in that case
     # rather than treating two ts-less rows as "tied".
-    boundary_ts = rows[-n].get("ts")
-    start = len(rows) - n
+    start = sent_idx[-n]
+    boundary_ts = rows[start].get("ts")
     while start > 0 and boundary_ts is not None and rows[start - 1].get("ts") == boundary_ts:
         start -= 1
     if start == 0 and boundary_ts is not None and rows[0].get("ts") == boundary_ts:
@@ -215,7 +231,7 @@ def _compute_ignore_streak_bounded(
     # from after an archive's year ends it: an older one can still be live, waiting for a clearer answer (#935).
     for archive in reversed(year_archives(audit_path)):
         year = archive.name.split(".")[1]
-        if len(rows) >= window_n_max or _has_resolution([r for r in rows if str(r.get("ts"))[:4] > year]):
+        if sum(1 for r in rows if r.get("decision") in _SEND_DECISIONS) >= window_n_max or _has_resolution([r for r in rows if str(r.get("ts"))[:4] > year]):
             break
         # A rotation cut short leaves a row in both, and then maybe two versions of it in the archive; the newest counts.
         have = {r.get("audit_id") for r in rows}
@@ -627,7 +643,7 @@ def compute_user_presence(persona_dir: Path, *, _now: datetime | None = None) ->
         # Imported here, not at the top: brain.ingest pulls the ingest pipeline and the provider stack.
         from brain.ingest.buffer import last_user_turn_ts
 
-        last_user_turn = last_user_turn_ts(persona_dir)
+        last_user_turn = last_user_turn_ts(persona_dir, now=now)
         if last_user_turn is None:
             silence_days = 0.0
         else:
