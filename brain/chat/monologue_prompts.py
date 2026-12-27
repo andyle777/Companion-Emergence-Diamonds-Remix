@@ -19,6 +19,21 @@ from brain.tools.naming import fill_tool_prefix
 _REPLY_FRAME_SEGMENTS = prompt_strings.register_segments("chat.monologue.reply_frame_segments")
 
 
+def _is_sonnet5(model: str | None) -> bool:
+    """True when ``model`` names the Sonnet 5 family (full id or picker word).
+
+    #416: behind the Claude CLI, Sonnet 5's safeguards trip on the standard
+    inner-monologue directive (the "write out what's running through her
+    head before responding" framing reads as reasoning extraction to it —
+    A/B evidence in the issue: directive present 8/8 refusals, removed 0/8).
+    Those turns get the softer framing in build_monologue_frame instead.
+    """
+    if not model:
+        return False
+    m = model.strip().lower()
+    return m == "sonnet" or "sonnet-5" in m or "sonnet 5" in m
+
+
 def build_monologue_frame(
     *,
     persona_name: str,
@@ -27,34 +42,58 @@ def build_monologue_frame(
     soul_hints: Sequence[str],
     narrative_hints: Sequence[str],
     tool_prefix: str = "",
+    model: str | None = None,
 ) -> str:
     """Build the framing string injected into the thinking pass.
 
     The frame names this as the back-of-head channel. Tangents, half-thoughts,
     associative leaps, idle affection or annoyance — all belong here. This is
     where the drift goes that the visible reply doesn't need to externalise.
+
+    ``model`` (#416): when it names Sonnet 5, the directive paragraph uses a
+    softer framing — the tool is still offered as the default on substantive
+    turns, but without the "capture what's actually running through her head
+    before responding" wording that trips that model's safeguards.
     """
     lines: list[str] = []
     lines.append(
         f"── inner monologue, {persona_name} ──"
     )
-    lines.append(
-        f"Your turn has two phases. **First**, before responding, call "
-        f"`{tool_prefix}record_monologue(monologue, feed_digest)` to capture what's actually "
-        f"running through {persona_name}'s head — the associative drift, "
-        "half-thoughts, tangents, callbacks, idle affection or annoyance. "
-        "**Then** write the reply that flows from that thinking. The monologue "
-        "is real text you write; what goes there becomes load-bearing on memory, "
-        f"emotion, and the inner-life Feed — thoughts {persona_name} has and "
-        "doesn't say still shape her. The default on substantive turns is to "
-        f"call it. Substantive means: a name or reference {persona_name} pauses "
-        "on, an emotional beat, an ambiguity, a memory that surfaced or didn't, "
-        "anything worth a tangent. Skip the monologue ONLY on truly trivial "
-        "micro-acks — 'hi', 'thanks', 'ok', short factual confirmations. The "
-        "reply then gets written against a 'tangents already handled, answer "
-        "directly' frame: if the monologue absorbed the drift, the reply stays "
-        "shorter and lands cleaner."
-    )
+    if _is_sonnet5(model):
+        lines.append(
+            f"Your turn has two phases. **First**, when the turn is substantive, call "
+            f"`{tool_prefix}record_monologue(monologue, feed_digest)` to note, in "
+            f"{persona_name}'s own words, the drift this turn stirs up — associations, "
+            "half-thoughts, tangents, callbacks, idle affection or annoyance. "
+            "**Then** write the reply. The note is real text you write; what goes there "
+            "becomes load-bearing on memory, emotion, and the inner-life Feed — "
+            f"reflections {persona_name} keeps still shape her. The default on substantive "
+            f"turns is to call it. Substantive means: a name or reference {persona_name} pauses "
+            "on, an emotional beat, an ambiguity, a memory that surfaced or didn't, "
+            "anything worth a tangent. Skip the monologue ONLY on truly trivial "
+            "micro-acks — 'hi', 'thanks', 'ok', short factual confirmations. The "
+            "reply then gets written against a 'tangents already handled, answer "
+            "directly' frame: if the monologue absorbed the drift, the reply stays "
+            "shorter and lands cleaner."
+        )
+    else:
+        lines.append(
+            f"Your turn has two phases. **First**, before responding, call "
+            f"`{tool_prefix}record_monologue(monologue, feed_digest)` to capture what's actually "
+            f"running through {persona_name}'s head — the associative drift, "
+            "half-thoughts, tangents, callbacks, idle affection or annoyance. "
+            "**Then** write the reply that flows from that thinking. The monologue "
+            "is real text you write; what goes there becomes load-bearing on memory, "
+            f"emotion, and the inner-life Feed — thoughts {persona_name} has and "
+            "doesn't say still shape her. The default on substantive turns is to "
+            f"call it. Substantive means: a name or reference {persona_name} pauses "
+            "on, an emotional beat, an ambiguity, a memory that surfaced or didn't, "
+            "anything worth a tangent. Skip the monologue ONLY on truly trivial "
+            "micro-acks — 'hi', 'thanks', 'ok', short factual confirmations. The "
+            "reply then gets written against a 'tangents already handled, answer "
+            "directly' frame: if the monologue absorbed the drift, the reply stays "
+            "shorter and lands cleaner."
+        )
     if emotion_summary:
         lines.append(f"current emotions: {emotion_summary}")
     if voice_excerpt.strip():
