@@ -61,6 +61,49 @@ class DamagedTextError(sqlite3.OperationalError):
     """A stored text is not valid UTF-8. The driver's own error type, told apart because no later read can heal it (#992)."""
 
 
+def _decode_text_lenient(raw: bytes) -> str:
+    """The fallback text factory (#968): invalid UTF-8 becomes U+FFFD instead of raising."""
+    return str(raw, "utf-8", errors="replace")
+
+
+_damaged_text_fallbacks = 0
+
+
+def damaged_text_fallback_count() -> int:
+    """How many reads have been salvaged by the damaged-text fallback (#968)."""
+    return _damaged_text_fallbacks
+
+
+def fetchall_with_damaged_text_fallback(
+    conn: sqlite3.Connection, sql: str, parameters: tuple = ()
+) -> list:
+    """Run a read and return all its rows, salvaging damaged text (#968).
+
+    The hot-path factory stays strict: the first attempt raises
+    `DamagedTextError` exactly as before. Only on that error is the read
+    retried ONCE with the lenient factory (invalid bytes become U+FFFD, so
+    the row comes back degraded instead of failing every read that meets
+    it); the connection's original factory is restored afterwards and the
+    salvage is counted (`damaged_text_fallback_count`) and logged without
+    the damaged text. Callers opt in per read; nothing about other reads
+    on the connection changes.
+    """
+    global _damaged_text_fallbacks
+    try:
+        return conn.execute(sql, parameters).fetchall()
+    except DamagedTextError:
+        pass
+    original = conn.text_factory
+    conn.text_factory = _decode_text_lenient
+    try:
+        rows = conn.execute(sql, parameters).fetchall()
+    finally:
+        conn.text_factory = original
+    _damaged_text_fallbacks += 1
+    logger.warning("damaged text salvaged with replacement characters on a fallback read")
+    return rows
+
+
 @dataclass(frozen=True)
 class OpenProfile:
     """What differs between stores: the busy timeout and the WAL-failure policy."""
@@ -101,6 +144,82 @@ def close_on_error(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
+def _validate_freelist(conn: sqlite3.Connection, db_path: str | Path) -> None:
+    """Own freelist validation (#1021), independent of `PRAGMA integrity_check`.
+
+    Some SQLite builds skip freelist verification inside integrity_check, so
+    a damaged freelist that names live pages (or the same page twice) can
+    pass it — and a later save then hands a live page to a new row and
+    overwrites a memory. Here the freelist is walked from the database
+    file's own header and trunk pages: every freelist page must be in
+    range, appear exactly once, total the header's freelist count, and not
+    be a live page (per dbstat, falling back to sqlite_master root pages).
+
+    File-backed databases only; anything unreadable or header-less (an
+    in-memory database, a not-yet-written file) is skipped, as is a
+    database with no freelist.
+    """
+    import struct
+
+    path = Path(db_path)
+    if str(db_path) == ":memory:" or not path.is_file():
+        return
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return
+    if len(data) < 100:
+        return
+    page_size = struct.unpack(">H", data[16:18])[0]
+    if page_size == 1:
+        page_size = 65536
+    if page_size <= 0 or len(data) % page_size:
+        return
+    page_count = len(data) // page_size
+    first_trunk = struct.unpack(">I", data[32:36])[0]
+    freelist_count = struct.unpack(">I", data[36:40])[0]
+    if first_trunk == 0 and freelist_count == 0:
+        return
+
+    from brain.health.anomaly import BrainIntegrityError
+
+    def bad(detail: str) -> BrainIntegrityError:
+        return BrainIntegrityError(str(db_path), f"freelist validation: {detail}")
+
+    seen: set[int] = set()
+    trunk = first_trunk
+    while trunk:
+        if trunk < 2 or trunk > page_count:
+            raise bad(f"trunk page {trunk} out of range 2..{page_count}")
+        if trunk in seen:
+            raise bad(f"page {trunk} appears twice in the freelist")
+        seen.add(trunk)
+        off = (trunk - 1) * page_size
+        next_trunk, leaf_count = struct.unpack(">II", data[off : off + 8])
+        if leaf_count > (page_size - 8) // 4:
+            raise bad(f"freelist leaf count {leaf_count} too large on page {trunk}")
+        for i in range(leaf_count):
+            leaf = struct.unpack(">I", data[off + 8 + 4 * i : off + 12 + 4 * i])[0]
+            if leaf < 2 or leaf > page_count:
+                raise bad(f"freelist page {leaf} out of range 2..{page_count}")
+            if leaf in seen:
+                raise bad(f"page {leaf} appears twice in the freelist")
+            seen.add(leaf)
+        trunk = next_trunk
+    if len(seen) != freelist_count:
+        raise bad(f"header freelist count is {freelist_count} but the chain holds {len(seen)} pages")
+    try:
+        live = {int(row[0]) for row in conn.execute("SELECT pageno FROM dbstat")}
+    except sqlite3.Error:
+        live = {
+            int(row[0])
+            for row in conn.execute("SELECT rootpage FROM sqlite_master WHERE rootpage > 0")
+        }
+    overlap = seen & live
+    if overlap:
+        raise bad(f"freelist names live page(s) {sorted(overlap)}")
+
+
 def check_integrity(conn: sqlite3.Connection, db_path: str | Path, *, caller: str) -> None:
     """Run `PRAGMA integrity_check` (with the transient-error retry) and raise
     `BrainIntegrityError` if the result is not `[("ok",)]`.
@@ -114,6 +233,7 @@ def check_integrity(conn: sqlite3.Connection, db_path: str | Path, *, caller: st
         from brain.health.anomaly import BrainIntegrityError
 
         raise BrainIntegrityError(str(db_path), detail)
+    _validate_freelist(conn, db_path)
 
 
 def open_store_connection(
