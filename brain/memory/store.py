@@ -32,6 +32,7 @@ import numpy as np
 from brain import dev_constants, tunables
 from brain.memory import cost_series
 from brain.memory.floor_calibration import RETENTION_WINDOW_DAYS_DEFAULT
+from brain.utils.clamp import clamp
 from brain.utils.log_throttle import warn_throttled
 from brain.utils.sqlite_open import (
     OpenProfile,
@@ -139,7 +140,8 @@ def clamp_importance(x: float) -> float:
     emit importance > 10.0, and a legitimate value already in range is
     never altered.
     """
-    return min(10.0, max(0.0, float(x)))
+    # The shared clamp (#495): NaN reads as 0.0, as this helper always did.
+    return clamp(float(x), 0.0, 10.0)
 
 
 def _json_column(value: dict[str, Any]) -> str:
@@ -925,6 +927,28 @@ CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories
         VALUES ('delete', old.rowid, old.content);
     INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
 END;
+
+-- Trigram FTS5 index (#317): the default unicode61 tokenizer treats a
+-- space-less script run (CJK, and unsegmented text generally) as ONE token,
+-- so a substring query can never match it. The trigram tokenizer indexes
+-- every 3-character window, making substring search work for those scripts.
+-- Same external-content shape and sync triggers as memories_fts; populated
+-- for pre-existing rows by the run-once rebuild in `_finish_open`.
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts_trigram USING fts5(
+    content, content='memories', content_rowid='rowid', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts_trigram(rowid, content) VALUES (new.rowid, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_au AFTER UPDATE OF content ON memories BEGIN
+    INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+    INSERT INTO memories_fts_trigram(rowid, content) VALUES (new.rowid, new.content);
+END;
 """
 
 
@@ -966,7 +990,7 @@ class FtsPhrases(tuple):
 def _to_fts_match(query: str | Sequence[str]) -> str:
     """Build an FTS5 MATCH expression from a query.
 
-    A raw query STRING is tokenized (split on ``[^A-Za-z0-9]+``, drop tokens
+    A raw query STRING is tokenized (split on runs of non-word characters (Unicode letters/digits, #317), drop tokens
     shorter than ``_FTS_TOKEN_MIN_LEN``, dedup case-insensitively) and
     **OR-joins each term wrapped in double-quotes** — e.g.
     ``'"henryk" OR "preferences"'``.
@@ -994,7 +1018,7 @@ def _to_fts_match(query: str | Sequence[str]) -> str:
         seen_phrases: set[str] = set()
         phrases: list[str] = []
         for phrase in query:
-            words = re.findall(r"[A-Za-z0-9]+", phrase)
+            words = re.findall(r"[^\W_]+", phrase)
             if not words:
                 continue
             text = " ".join(words)
@@ -1005,10 +1029,10 @@ def _to_fts_match(query: str | Sequence[str]) -> str:
             phrases.append(f'"{text}"')
         return " OR ".join(phrases)
     if isinstance(query, str):
-        pieces = re.split(r"[^A-Za-z0-9]+", query)
+        pieces = re.findall(r"[^\W_]+", query)
         min_len = _FTS_TOKEN_MIN_LEN
     else:
-        pieces = [p for token in query for p in re.split(r"[^A-Za-z0-9]+", token)]
+        pieces = [p for token in query for p in re.findall(r"[^\W_]+", token)]
         min_len = 1
     seen: set[str] = set()
     terms: list[str] = []
@@ -1138,7 +1162,22 @@ class MemoryStore:
     def _finish_open(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
         self._conn.row_factory = sqlite3.Row
+        # #317 run-once migration: an external-content FTS table created by
+        # _SCHEMA starts EMPTY for rows that already exist, so when the
+        # trigram table is new, rebuild it from `memories` once. Later opens
+        # see the table and skip this; the sync triggers keep it current.
+        _had_trigram = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'memories_fts_trigram'"
+            ).fetchone()
+            is not None
+        )
         self._conn.executescript(_SCHEMA)
+        if not _had_trigram:
+            self._conn.execute(
+                "INSERT INTO memories_fts_trigram(memories_fts_trigram) VALUES ('rebuild')"
+            )
         # Idempotent column migration for upgraded personas — _SCHEMA's
         # CREATE TABLE IF NOT EXISTS leaves pre-existing tables alone, so
         # we check for missing columns + add them with their defaults.
@@ -1597,25 +1636,26 @@ class MemoryStore:
         the vector, then calls this method to do the actual persisting, so
         the two never drift apart.
         """
-        from brain.memory.embedding_matrix import build_embedding_matrix
+        with self._rolls_back_on_error():
+            from brain.memory.embedding_matrix import build_embedding_matrix
 
-        vec = np.asarray(vector, dtype=np.float32)
-        self._conn.execute(
-            "UPDATE memories SET embedding = ?, embedding_model_id = ? WHERE id = ?",
-            (vec.tobytes(), model_id, memory_id),
-        )
-        self._conn.commit()
-        try:
-            build_embedding_matrix(self.db_path).put(memory_id, vec)
-        except Exception:  # noqa: BLE001 — row is already committed-embedded; a
-            # matrix-cache write failure must not surface as an embed failure.
-            logger.warning(
-                "MemoryStore.write_embedding: warm-matrix put failed for id=%s after "
-                "the row's embedding was already committed — the matrix "
-                "self-heals on rebuild, so this is logged, not raised",
-                memory_id,
-                exc_info=True,
+            vec = np.asarray(vector, dtype=np.float32)
+            self._conn.execute(
+                "UPDATE memories SET embedding = ?, embedding_model_id = ? WHERE id = ?",
+                (vec.tobytes(), model_id, memory_id),
             )
+            self._conn.commit()
+            try:
+                build_embedding_matrix(self.db_path).put(memory_id, vec)
+            except Exception:  # noqa: BLE001 — row is already committed-embedded; a
+                # matrix-cache write failure must not surface as an embed failure.
+                logger.warning(
+                    "MemoryStore.write_embedding: warm-matrix put failed for id=%s after "
+                    "the row's embedding was already committed — the matrix "
+                    "self-heals on rebuild, so this is logged, not raised",
+                    memory_id,
+                    exc_info=True,
+                )
 
     def _reembed_or_clear(self, memory_id: str, content: str) -> None:
         """Keep a row's embedding coherent with its content after ANY
@@ -1656,15 +1696,19 @@ class MemoryStore:
                 exc_info=True,
             )
         try:
-            self._conn.execute(
-                "UPDATE memories SET embedding = NULL, embedding_model_id = NULL WHERE id = ?",
-                (memory_id,),
-            )
-            self._conn.commit()
+            with self._rolls_back_on_error():
+                self._conn.execute(
+                    "UPDATE memories SET embedding = NULL, embedding_model_id = NULL WHERE id = ?",
+                    (memory_id,),
+                )
+                self._conn.commit()
             from brain.memory.embedding_matrix import build_embedding_matrix
 
             build_embedding_matrix(self.db_path).evict(memory_id)
         except Exception:  # noqa: BLE001 — best-effort cleanup, never raise
+            # #647: _rolls_back_on_error has already ended the transaction this
+            # clear opened, so a failed clear/commit leaves none open for the
+            # next writer (the rollback re-raises into this handler).
             logger.warning(
                 "MemoryStore._reembed_or_clear: failed to clear/evict stale embedding for id=%s",
                 memory_id,
@@ -1710,25 +1754,64 @@ class MemoryStore:
         makes `run_clustering_pass` idempotent/resumable, same guarantee
         `replace_pass` provided for the old side table.
         """
-        self._conn.execute(
-            "UPDATE memories SET cluster_id = NULL, cluster_model_id = NULL "
-            "WHERE cluster_model_id = ?",
-            (model_id,),
-        )
-        self._conn.executemany(
-            "UPDATE memories SET cluster_id = ?, cluster_model_id = ? WHERE id = ?",
-            [(cluster_id, model_id, mem_id) for mem_id, cluster_id in memberships.items()],
-        )
-        self._conn.execute("DELETE FROM cluster_centroids WHERE model_id = ?", (model_id,))
-        self._conn.executemany(
-            "INSERT INTO cluster_centroids (model_id, cluster_id, centroid, dim) "
-            "VALUES (?, ?, ?, ?)",
-            [
-                (model_id, i, centroid.astype(np.float32).tobytes(), centroid.shape[0])
+        # #894: write only what changed. The wholesale clear + re-stamp of
+        # every row (and delete + re-insert of every centroid) held the
+        # memories.db write lock for the whole pass although a typical pass
+        # moves few memberships; the diff below touches only rows whose
+        # membership actually changes and centroids that differ, are new, or
+        # are gone. The result is identical to the wholesale replace.
+        with self._rolls_back_on_error():
+            current = {
+                row[0]: int(row[1])
+                for row in self._conn.execute(
+                    "SELECT id, cluster_id FROM memories WHERE cluster_model_id = ?", (model_id,)
+                ).fetchall()
+            }
+            removed = [mem_id for mem_id in current if mem_id not in memberships]
+            if removed:
+                self._conn.executemany(
+                    "UPDATE memories SET cluster_id = NULL, cluster_model_id = NULL WHERE id = ?",
+                    [(mem_id,) for mem_id in removed],
+                )
+            changed = [
+                (cluster_id, model_id, mem_id)
+                for mem_id, cluster_id in memberships.items()
+                if current.get(mem_id) != cluster_id
+            ]
+            if changed:
+                self._conn.executemany(
+                    "UPDATE memories SET cluster_id = ?, cluster_model_id = ? WHERE id = ?",
+                    changed,
+                )
+            stored_centroids = {
+                int(row[0]): (row[1], int(row[2]))
+                for row in self._conn.execute(
+                    "SELECT cluster_id, centroid, dim FROM cluster_centroids WHERE model_id = ?",
+                    (model_id,),
+                ).fetchall()
+            }
+            new_centroids = {
+                i: (centroid.astype(np.float32).tobytes(), centroid.shape[0])
                 for i, centroid in enumerate(centroids)
-            ],
-        )
-        self._conn.commit()
+            }
+            gone = [cid for cid in stored_centroids if cid not in new_centroids]
+            if gone:
+                self._conn.executemany(
+                    "DELETE FROM cluster_centroids WHERE model_id = ? AND cluster_id = ?",
+                    [(model_id, cid) for cid in gone],
+                )
+            upserts = [
+                (model_id, cid, blob, dim)
+                for cid, (blob, dim) in new_centroids.items()
+                if stored_centroids.get(cid) != (blob, dim)
+            ]
+            if upserts:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO cluster_centroids (model_id, cluster_id, centroid, dim) "
+                    "VALUES (?, ?, ?, ?)",
+                    upserts,
+                )
+            self._conn.commit()
 
     def get_cluster_id(self, memory_id: str) -> tuple[int, str] | None:
         """`(cluster_id, cluster_model_id)` for `memory_id`'s row, or
@@ -1803,23 +1886,24 @@ class MemoryStore:
         caller that forgets to guard it fails loudly instead of silently
         losing calibration data.
         """
-        if score_scale not in (CALIBRATION_SCORE_SCALE, COSINE_SCORE_SCALE):
-            raise ValueError(f"log_calibration_sample: unknown score_scale {score_scale!r}")
-        self._conn.execute(
-            "INSERT INTO calibration_log "
-            "(query, candidate_ids, reranker_scores, reranker_model_id, score_scale, "
-            "candidate_docs) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                query,
-                json.dumps(list(candidate_ids)),
-                json.dumps([float(s) for s in reranker_scores]),
-                reranker_model_id,
-                score_scale,
-                json.dumps(list(candidate_docs)) if candidate_docs is not None else None,
-            ),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            if score_scale not in (CALIBRATION_SCORE_SCALE, COSINE_SCORE_SCALE):
+                raise ValueError(f"log_calibration_sample: unknown score_scale {score_scale!r}")
+            self._conn.execute(
+                "INSERT INTO calibration_log "
+                "(query, candidate_ids, reranker_scores, reranker_model_id, score_scale, "
+                "candidate_docs) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    query,
+                    json.dumps(list(candidate_ids)),
+                    json.dumps([float(s) for s in reranker_scores]),
+                    reranker_model_id,
+                    score_scale,
+                    json.dumps(list(candidate_docs)) if candidate_docs is not None else None,
+                ),
+            )
+            self._conn.commit()
 
     def prune_calibration_log(
         self, *, window_days: float | None = None, now: datetime | None = None
@@ -1858,26 +1942,27 @@ class MemoryStore:
         per-turn recall path. Returns the number of rows deleted (0 if none
         were due).
         """
-        if window_days is None:
-            window_days = tunables.get_tunable(
-                "calibration.retention_window_days", CALIBRATION_LOG_RETENTION_WINDOW_DAYS
+        with self._rolls_back_on_error():
+            if window_days is None:
+                window_days = tunables.get_tunable(
+                    "calibration.retention_window_days", CALIBRATION_LOG_RETENTION_WINDOW_DAYS
+                )
+            ref = now if now is not None else datetime.now(UTC)
+            if ref.tzinfo is not None:
+                # F2c inc9: same normalization as `_selftune_week_cutoff`, so a
+                # tz-aware non-UTC `now` cuts on its UTC date (identity for UTC).
+                ref = ref.astimezone(UTC)
+            cutoff_bucket = (ref - timedelta(days=window_days)).strftime("%Y-%m-%d")
+            stored = self._f2a_view_cutoff_bucket()
+            view = cutoff_bucket if stored is None else max(stored, cutoff_bucket)
+            self._conn.execute(
+                "INSERT INTO calibration_log_retention_state (id, f2a_view_cutoff_bucket) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET f2a_view_cutoff_bucket = excluded.f2a_view_cutoff_bucket",
+                (view,),
             )
-        ref = now if now is not None else datetime.now(UTC)
-        if ref.tzinfo is not None:
-            # F2c inc9: same normalization as `_selftune_week_cutoff`, so a
-            # tz-aware non-UTC `now` cuts on its UTC date (identity for UTC).
-            ref = ref.astimezone(UTC)
-        cutoff_bucket = (ref - timedelta(days=window_days)).strftime("%Y-%m-%d")
-        stored = self._f2a_view_cutoff_bucket()
-        view = cutoff_bucket if stored is None else max(stored, cutoff_bucket)
-        self._conn.execute(
-            "INSERT INTO calibration_log_retention_state (id, f2a_view_cutoff_bucket) VALUES (1, ?) "
-            "ON CONFLICT(id) DO UPDATE SET f2a_view_cutoff_bucket = excluded.f2a_view_cutoff_bucket",
-            (view,),
-        )
-        deleted = self._delete_unheld_before(cutoff_bucket, now=ref)
-        self._conn.commit()
-        return deleted
+            deleted = self._delete_unheld_before(cutoff_bucket, now=ref)
+            self._conn.commit()
+            return deleted
 
     def _f2a_view_cutoff_bucket(self) -> str | None:
         """The stored F2a view cutoff (F2c inc8), or `None` when no prune has
@@ -1929,12 +2014,13 @@ class MemoryStore:
         since inc8, so no row is held. Called only at the end of a FIRED
         weekly self-tune tick (`judge_selftune._run_judge_selftune_tick`),
         offline (I6). Returns the number of rows deleted."""
-        view = self._f2a_view_cutoff_bucket()
-        if view is None:
-            return 0
-        deleted = self._delete_unheld_before(view, now=now)
-        self._conn.commit()
-        return deleted
+        with self._rolls_back_on_error():
+            view = self._f2a_view_cutoff_bucket()
+            if view is None:
+                return 0
+            deleted = self._delete_unheld_before(view, now=now)
+            self._conn.commit()
+            return deleted
 
     def sample_unlabeled_calibration_rows(
         self, limit: int, *, cosine: bool | None = None
@@ -2024,17 +2110,18 @@ class MemoryStore:
         `sample_unlabeled_calibration_rows`'s `WHERE` clause, so a row is
         never re-sampled or re-labeled on a later tick.
         """
-        self._conn.execute(
-            "UPDATE calibration_log SET local_judge_label = ?, haiku_label = ?, "
-            "local_judge_raw_score = ? WHERE id = ?",
-            (
-                json.dumps(local_judge_label),
-                json.dumps(haiku_label),
-                json.dumps(local_judge_raw_score) if local_judge_raw_score is not None else None,
-                row_id,
-            ),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            self._conn.execute(
+                "UPDATE calibration_log SET local_judge_label = ?, haiku_label = ?, "
+                "local_judge_raw_score = ? WHERE id = ?",
+                (
+                    json.dumps(local_judge_label),
+                    json.dumps(haiku_label),
+                    json.dumps(local_judge_raw_score) if local_judge_raw_score is not None else None,
+                    row_id,
+                ),
+            )
+            self._conn.commit()
 
     def labeled_calibration_pairs(
         self, reranker_model_id: str, score_scale: str = CALIBRATION_SCORE_SCALE
@@ -2285,25 +2372,26 @@ class MemoryStore:
         a test can exercise a legacy 'raw' row without reaching around this
         method's public contract.
         """
-        self._conn.execute(
-            "INSERT INTO reranker_floor_calibration "
-            "(reranker_model_id, floor, raw_fit_floor, sample_pairs, is_cold_start, "
-            "updated_at, score_scale) "
-            "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?) "
-            "ON CONFLICT(reranker_model_id) DO UPDATE SET "
-            "floor = excluded.floor, raw_fit_floor = excluded.raw_fit_floor, "
-            "sample_pairs = excluded.sample_pairs, is_cold_start = excluded.is_cold_start, "
-            "updated_at = excluded.updated_at, score_scale = excluded.score_scale",
-            (
-                reranker_model_id,
-                float(floor),
-                float(raw_fit_floor),
-                int(sample_pairs),
-                int(is_cold_start),
-                str(score_scale),
-            ),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            self._conn.execute(
+                "INSERT INTO reranker_floor_calibration "
+                "(reranker_model_id, floor, raw_fit_floor, sample_pairs, is_cold_start, "
+                "updated_at, score_scale) "
+                "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?) "
+                "ON CONFLICT(reranker_model_id) DO UPDATE SET "
+                "floor = excluded.floor, raw_fit_floor = excluded.raw_fit_floor, "
+                "sample_pairs = excluded.sample_pairs, is_cold_start = excluded.is_cold_start, "
+                "updated_at = excluded.updated_at, score_scale = excluded.score_scale",
+                (
+                    reranker_model_id,
+                    float(floor),
+                    float(raw_fit_floor),
+                    int(sample_pairs),
+                    int(is_cold_start),
+                    str(score_scale),
+                ),
+            )
+            self._conn.commit()
 
     def get_persisted_cosine_floor(self, embedder_model_id: str) -> dict[str, Any] | None:
         """Return ONLY the PERSISTED `cosine_floor_calibration` row for
@@ -2593,23 +2681,24 @@ class MemoryStore:
         `cosine_floor_calibration`, called only by the daily tick's
         `floor_calibration.derive_and_persist_cosine_floor` on an accepted
         cycle. Same wholesale-replace upsert as `write_reranker_floor`."""
-        self._conn.execute(
-            "INSERT INTO cosine_floor_calibration "
-            "(embedder_model_id, floor, raw_fit_floor, sample_pairs, is_cold_start, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
-            "ON CONFLICT(embedder_model_id) DO UPDATE SET "
-            "floor = excluded.floor, raw_fit_floor = excluded.raw_fit_floor, "
-            "sample_pairs = excluded.sample_pairs, is_cold_start = excluded.is_cold_start, "
-            "updated_at = excluded.updated_at",
-            (
-                embedder_model_id,
-                float(floor),
-                float(raw_fit_floor),
-                int(sample_pairs),
-                int(is_cold_start),
-            ),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            self._conn.execute(
+                "INSERT INTO cosine_floor_calibration "
+                "(embedder_model_id, floor, raw_fit_floor, sample_pairs, is_cold_start, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(embedder_model_id) DO UPDATE SET "
+                "floor = excluded.floor, raw_fit_floor = excluded.raw_fit_floor, "
+                "sample_pairs = excluded.sample_pairs, is_cold_start = excluded.is_cold_start, "
+                "updated_at = excluded.updated_at",
+                (
+                    embedder_model_id,
+                    float(floor),
+                    float(raw_fit_floor),
+                    int(sample_pairs),
+                    int(is_cold_start),
+                ),
+            )
+            self._conn.commit()
 
     def get_judge_selftune_state(self, judge_model_id: str) -> dict[str, Any] | None:
         """Return the PERSISTED `judge_selftune_state` marker row for
@@ -2663,16 +2752,17 @@ class MemoryStore:
         — a tick that does not fire (not enough new Haiku-labeled decisions
         yet) must NOT call this.
         """
-        self._conn.execute(
-            "INSERT INTO judge_selftune_state "
-            "(judge_model_id, last_trained_at, updated_at) "
-            "VALUES (?, ?, CURRENT_TIMESTAMP) "
-            "ON CONFLICT(judge_model_id) DO UPDATE SET "
-            "last_trained_at = excluded.last_trained_at, "
-            "updated_at = excluded.updated_at",
-            (judge_model_id, last_trained_at.isoformat()),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            self._conn.execute(
+                "INSERT INTO judge_selftune_state "
+                "(judge_model_id, last_trained_at, updated_at) "
+                "VALUES (?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(judge_model_id) DO UPDATE SET "
+                "last_trained_at = excluded.last_trained_at, "
+                "updated_at = excluded.updated_at",
+                (judge_model_id, last_trained_at.isoformat()),
+            )
+            self._conn.commit()
 
     def count_new_haiku_decisions(self, *, now: datetime | None = None) -> tuple[int, list[int]]:
         """Count UNCONSUMED non-None `haiku_label` POSITIONS across
@@ -2757,14 +2847,15 @@ class MemoryStore:
         judge_selftune` for why inc2 consumes without training yet, and
         what inc3 must change about when this is called.
         """
-        if not row_ids:
-            return
-        now_iso = consumed_at.isoformat()
-        self._conn.executemany(
-            "UPDATE calibration_log SET selftune_consumed_at = ? WHERE id = ?",
-            [(now_iso, row_id) for row_id in row_ids],
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            if not row_ids:
+                return
+            now_iso = consumed_at.isoformat()
+            self._conn.executemany(
+                "UPDATE calibration_log SET selftune_consumed_at = ? WHERE id = ?",
+                [(now_iso, row_id) for row_id in row_ids],
+            )
+            self._conn.commit()
 
     def judge_knob_refit_pairs(self, row_ids: list[int]) -> list[tuple[float, str]]:
         """`(judge_raw_score, effective_label)` pairs for F2c inc3's
@@ -3061,16 +3152,17 @@ class MemoryStore:
         `write_judge_selftune_state`'s own "only on a completed firing"
         contract.
         """
-        self._conn.execute(
-            "INSERT INTO judge_knob_calibration "
-            "(judge_model_id, slope, intercept, updated_at) "
-            "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
-            "ON CONFLICT(judge_model_id) DO UPDATE SET "
-            "slope = excluded.slope, intercept = excluded.intercept, "
-            "updated_at = excluded.updated_at",
-            (judge_model_id, float(slope), float(intercept)),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            self._conn.execute(
+                "INSERT INTO judge_knob_calibration "
+                "(judge_model_id, slope, intercept, updated_at) "
+                "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(judge_model_id) DO UPDATE SET "
+                "slope = excluded.slope, intercept = excluded.intercept, "
+                "updated_at = excluded.updated_at",
+                (judge_model_id, float(slope), float(intercept)),
+            )
+            self._conn.commit()
 
     def list_judge_knob_keys(self) -> list[str]:
         """Every `judge_knob_calibration` key (F2c inc9) — read by the weekly
@@ -3084,11 +3176,12 @@ class MemoryStore:
         checkpoint's knob after the swap, or an orphan left by a staged
         checkpoint that was never swapped in). A missing row is a no-op.
         Returns the number of rows deleted."""
-        cur = self._conn.execute(
-            "DELETE FROM judge_knob_calibration WHERE judge_model_id = ?", (judge_model_id,)
-        )
-        self._conn.commit()
-        return cur.rowcount
+        with self._rolls_back_on_error():
+            cur = self._conn.execute(
+                "DELETE FROM judge_knob_calibration WHERE judge_model_id = ?", (judge_model_id,)
+            )
+            self._conn.commit()
+            return cur.rowcount
 
     def get(self, memory_id: str, *, bump: bool | float = True) -> Memory | None:
         """Return the Memory with the given id, or None. Bumps
@@ -3134,11 +3227,12 @@ class MemoryStore:
         Callers already hold the ``Memory`` objects (``_build_recall_block``),
         so this does not re-``get()`` each surfaced memory.
         """
-        self._conn.execute(
-            "UPDATE memories SET recall_count = recall_count + ? WHERE id = ?",
-            (amount, memory_id),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            self._conn.execute(
+                "UPDATE memories SET recall_count = recall_count + ? WHERE id = ?",
+                (amount, memory_id),
+            )
+            self._conn.commit()
 
     def list_by_domain(
         self, domain: str, active_only: bool = True, limit: int | None = None
@@ -3510,94 +3604,96 @@ class MemoryStore:
         content with summary (keeping the made-on date: `carry_date_prefix`),
         set state='fading'. Raises KeyError if unknown.
         """
-        row = self._conn.execute("SELECT state, content FROM memories WHERE id = ?", (memory_id,)).fetchone()
-        if row is None:
-            raise KeyError(f"Unknown memory id: {memory_id!r}")
-        if row["state"] == "fading":
-            logger.warning(
-                "fade called on memory id=%s already in fading state — noop to preserve content_snapshot",
-                memory_id,
+        with self._rolls_back_on_error():
+            row = self._conn.execute("SELECT state, content FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown memory id: {memory_id!r}")
+            if row["state"] == "fading":
+                logger.warning(
+                    "fade called on memory id=%s already in fading state — noop to preserve content_snapshot",
+                    memory_id,
+                )
+                return
+            summary = carry_date_prefix(row["content"], summary)
+            # F1 #259 increment-2 red-team fix: embedding/embedding_model_id are
+            # NULLed IN THE SAME UPDATE/commit as the content change, so the
+            # durable intermediate state after a crash right here is {summary
+            # content, NULL embedding} — backfill-eligible, never a stale vector
+            # against the pre-fade content. See `update()`'s matching comment.
+            self._conn.execute(
+                "UPDATE memories SET content_snapshot = content, content = ?, "
+                "state = 'fading', embedding = NULL, embedding_model_id = NULL "
+                "WHERE id = ?",
+                (summary, memory_id),
             )
-            return
-        summary = carry_date_prefix(row["content"], summary)
-        # F1 #259 increment-2 red-team fix: embedding/embedding_model_id are
-        # NULLed IN THE SAME UPDATE/commit as the content change, so the
-        # durable intermediate state after a crash right here is {summary
-        # content, NULL embedding} — backfill-eligible, never a stale vector
-        # against the pre-fade content. See `update()`'s matching comment.
-        self._conn.execute(
-            "UPDATE memories SET content_snapshot = content, content = ?, "
-            "state = 'fading', embedding = NULL, embedding_model_id = NULL "
-            "WHERE id = ?",
-            (summary, memory_id),
-        )
-        self._conn.commit()
-        # Evict the in-memory matrix entry at the same point, so a
-        # concurrent recall in the brief re-embed window below degrades to
-        # lexical rather than serving the stale in-memory vector.
-        try:
-            from brain.memory.embedding_matrix import build_embedding_matrix
+            self._conn.commit()
+            # Evict the in-memory matrix entry at the same point, so a
+            # concurrent recall in the brief re-embed window below degrades to
+            # lexical rather than serving the stale in-memory vector.
+            try:
+                from brain.memory.embedding_matrix import build_embedding_matrix
 
-            build_embedding_matrix(self.db_path).evict(memory_id)
-        except Exception:  # noqa: BLE001 — best-effort, must not block fade()
-            logger.warning(
-                "MemoryStore.fade: matrix evict failed for id=%s", memory_id, exc_info=True
-            )
-        # F1 #259 step 5: content changed (full body -> summary) — re-embed
-        # synchronously so the row's vector reflects the faded summary, not
-        # the pre-fade content (or clear on failure; see
-        # `_reembed_or_clear`'s docstring). On failure the row is already
-        # NULL (self-healing) — that clear-on-failure branch is now
-        # belt-and-suspenders.
-        self._reembed_or_clear(memory_id, summary)
+                build_embedding_matrix(self.db_path).evict(memory_id)
+            except Exception:  # noqa: BLE001 — best-effort, must not block fade()
+                logger.warning(
+                    "MemoryStore.fade: matrix evict failed for id=%s", memory_id, exc_info=True
+                )
+            # F1 #259 step 5: content changed (full body -> summary) — re-embed
+            # synchronously so the row's vector reflects the faded summary, not
+            # the pre-fade content (or clear on failure; see
+            # `_reembed_or_clear`'s docstring). On failure the row is already
+            # NULL (self-healing) — that clear-on-failure branch is now
+            # belt-and-suspenders.
+            self._reembed_or_clear(memory_id, summary)
 
     def unfade(self, memory_id: str) -> None:
         """Unfade a memory: restore content from content_snapshot, clear
         snapshot, set state='active'. NULL snapshot logs a warning and
         returns without mutating (defensive). Raises KeyError if unknown.
         """
-        if not self._conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone():
-            raise KeyError(f"Unknown memory id: {memory_id!r}")
-        row = self._conn.execute(
-            "SELECT content_snapshot FROM memories WHERE id = ?", (memory_id,)
-        ).fetchone()
-        if row["content_snapshot"] is None:
-            logger.warning(
-                "unfade called on memory id=%s with NULL content_snapshot — noop",
-                memory_id,
+        with self._rolls_back_on_error():
+            if not self._conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone():
+                raise KeyError(f"Unknown memory id: {memory_id!r}")
+            row = self._conn.execute(
+                "SELECT content_snapshot FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+            if row["content_snapshot"] is None:
+                logger.warning(
+                    "unfade called on memory id=%s with NULL content_snapshot — noop",
+                    memory_id,
+                )
+                return
+            restored_content = row["content_snapshot"]
+            # F1 #259 increment-2 red-team fix: embedding/embedding_model_id are
+            # NULLed IN THE SAME UPDATE/commit as the content change, so the
+            # durable intermediate state after a crash right here is {restored
+            # content, NULL embedding} — backfill-eligible, never a stale vector
+            # against the pre-unfade (summary) content. See `update()`'s
+            # matching comment.
+            self._conn.execute(
+                "UPDATE memories SET content = content_snapshot, content_snapshot = NULL, "
+                "state = 'active', embedding = NULL, embedding_model_id = NULL "
+                "WHERE id = ?",
+                (memory_id,),
             )
-            return
-        restored_content = row["content_snapshot"]
-        # F1 #259 increment-2 red-team fix: embedding/embedding_model_id are
-        # NULLed IN THE SAME UPDATE/commit as the content change, so the
-        # durable intermediate state after a crash right here is {restored
-        # content, NULL embedding} — backfill-eligible, never a stale vector
-        # against the pre-unfade (summary) content. See `update()`'s
-        # matching comment.
-        self._conn.execute(
-            "UPDATE memories SET content = content_snapshot, content_snapshot = NULL, "
-            "state = 'active', embedding = NULL, embedding_model_id = NULL "
-            "WHERE id = ?",
-            (memory_id,),
-        )
-        self._conn.commit()
-        # Evict the in-memory matrix entry at the same point, so a
-        # concurrent recall in the brief re-embed window below degrades to
-        # lexical rather than serving the stale in-memory vector.
-        try:
-            from brain.memory.embedding_matrix import build_embedding_matrix
+            self._conn.commit()
+            # Evict the in-memory matrix entry at the same point, so a
+            # concurrent recall in the brief re-embed window below degrades to
+            # lexical rather than serving the stale in-memory vector.
+            try:
+                from brain.memory.embedding_matrix import build_embedding_matrix
 
-            build_embedding_matrix(self.db_path).evict(memory_id)
-        except Exception:  # noqa: BLE001 — best-effort, must not block unfade()
-            logger.warning(
-                "MemoryStore.unfade: matrix evict failed for id=%s", memory_id, exc_info=True
-            )
-        # F1 #259 step 5: content changed back (summary -> restored full
-        # body) — re-embed synchronously so the row's vector reflects the
-        # restored content (or clear on failure; see `_reembed_or_clear`'s
-        # docstring). On failure the row is already NULL (self-healing) —
-        # that clear-on-failure branch is now belt-and-suspenders.
-        self._reembed_or_clear(memory_id, restored_content)
+                build_embedding_matrix(self.db_path).evict(memory_id)
+            except Exception:  # noqa: BLE001 — best-effort, must not block unfade()
+                logger.warning(
+                    "MemoryStore.unfade: matrix evict failed for id=%s", memory_id, exc_info=True
+                )
+            # F1 #259 step 5: content changed back (summary -> restored full
+            # body) — re-embed synchronously so the row's vector reflects the
+            # restored content (or clear on failure; see `_reembed_or_clear`'s
+            # docstring). On failure the row is already NULL (self-healing) —
+            # that clear-on-failure branch is now belt-and-suspenders.
+            self._reembed_or_clear(memory_id, restored_content)
 
     def set_active_clear_snapshot(self, memory_id: str) -> None:
         """Set `state='active'` and clear `content_snapshot` on one row, then commit.
@@ -3607,33 +3703,35 @@ class MemoryStore:
         restores content FROM the snapshot. Does not touch content, the embedding
         or any other row, and does not check that the id exists.
         """
-        self._conn.execute(
-            "UPDATE memories SET state='active', content_snapshot=NULL WHERE id=?",
-            (memory_id,),
-        )
-        self._conn.commit()
+        with self._rolls_back_on_error():
+            self._conn.execute(
+                "UPDATE memories SET state='active', content_snapshot=NULL WHERE id=?",
+                (memory_id,),
+            )
+            self._conn.commit()
 
     def hard_delete(self, memory_id: str) -> None:
         """Drop the row. Caller MUST write the graveyard entry first.
         Raises KeyError if unknown.
         """
-        if not self._conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone():
-            raise KeyError(f"Unknown memory id: {memory_id!r}")
-        self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-        self._conn.commit()
-        # F1 #259 step 5: the row (and its embedding) is gone — evict the
-        # warm-matrix entry too, best-effort, so a deleted memory's vector
-        # cannot linger in the matrix (the resurrection hazard `EmbeddingMatrix`
-        # itself guards against on the BUILD side; this is the delete-side
-        # half of "never orphan a vector on hard_delete", I2/spec §2).
-        try:
-            from brain.memory.embedding_matrix import build_embedding_matrix
+        with self._rolls_back_on_error():
+            if not self._conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone():
+                raise KeyError(f"Unknown memory id: {memory_id!r}")
+            self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            self._conn.commit()
+            # F1 #259 step 5: the row (and its embedding) is gone — evict the
+            # warm-matrix entry too, best-effort, so a deleted memory's vector
+            # cannot linger in the matrix (the resurrection hazard `EmbeddingMatrix`
+            # itself guards against on the BUILD side; this is the delete-side
+            # half of "never orphan a vector on hard_delete", I2/spec §2).
+            try:
+                from brain.memory.embedding_matrix import build_embedding_matrix
 
-            build_embedding_matrix(self.db_path).evict(memory_id)
-        except Exception:  # noqa: BLE001 — best-effort, hard_delete must not fail over this
-            logger.warning(
-                "MemoryStore.hard_delete: matrix evict failed for id=%s", memory_id, exc_info=True
-            )
+                build_embedding_matrix(self.db_path).evict(memory_id)
+            except Exception:  # noqa: BLE001 — best-effort, hard_delete must not fail over this
+                logger.warning(
+                    "MemoryStore.hard_delete: matrix evict failed for id=%s", memory_id, exc_info=True
+                )
 
     def count(self, active_only: bool = True) -> int:
         """Return the total count of memories."""
@@ -3838,6 +3936,15 @@ class MemoryStore:
             rows = self._conn.execute(sql, params).fetchall()
         else:
             rows = self._fts_rows_kept(sql, params, limit, keep, keep_budget)
+        if keep is None and not family_types:
+            rows = self._merge_trigram_rows(
+                rows,
+                query,
+                active_only=active_only,
+                include_fading=include_fading,
+                only_ids=only_ids,
+                limit=limit,
+            )
         amount = _bump_amount(bump)
         if rows and amount is not None:
             now_iso = datetime.now(UTC).isoformat()
@@ -3850,6 +3957,78 @@ class MemoryStore:
             )
             self._conn.commit()
         return [(_row_to_memory(row), float(row["_bm25"])) for row in rows]
+
+    def _merge_trigram_rows(
+        self,
+        rows: list[sqlite3.Row],
+        query: str | Sequence[str],
+        *,
+        active_only: bool,
+        include_fading: bool,
+        only_ids: Collection[str] | None,
+        limit: int | None,
+    ) -> list[sqlite3.Row]:
+        """Append trigram-index hits the default tokenizer cannot find (#317).
+
+        Only terms containing non-ASCII characters are sent to the trigram
+        table: those are the scripts unicode61 fragments or cannot segment
+        (a space-less CJK run is a single token there, so a substring query
+        never matches). Trigram terms need at least 3 characters. Hits are
+        appended after the main index's rows (the two bm25 scales are not
+        comparable), deduped by id, and the merged list keeps `limit`.
+        Only the plain path merges (no `keep` filter, no family ordering —
+        those callers keep the main index's exact semantics).
+        """
+        raw_terms: list[str] = []
+        if isinstance(query, str):
+            raw_terms = re.findall(r"[^\W_]+", query)
+        elif not isinstance(query, FtsPhrases):
+            raw_terms = [p for token in query for p in re.findall(r"[^\W_]+", token)]
+        terms: list[str] = []
+        seen_terms: set[str] = set()
+        for term in raw_terms:
+            if len(term) < 3 or term.isascii():
+                continue
+            low = term.lower()
+            if low in seen_terms:
+                continue
+            seen_terms.add(low)
+            terms.append(f'"{term}"')
+        if not terms:
+            return rows
+        sql = (
+            "SELECT m.*, bm25(memories_fts_trigram) AS _bm25 "
+            "FROM memories_fts_trigram f JOIN memories m ON m.rowid = f.rowid "
+            "WHERE memories_fts_trigram MATCH ?"
+        )
+        params: list[Any] = [" OR ".join(terms)]
+        if active_only:
+            sql += " AND m.active = 1"
+        if not include_fading:
+            sql += " AND m.state != 'fading'"
+        if only_ids is not None:
+            ids = sorted(only_ids)
+            if not ids:
+                return rows
+            sql += f" AND m.id IN ({','.join('?' * len(ids))})"
+            params.extend(ids)
+        sql += " ORDER BY _bm25 ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        try:
+            extra = self._conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return rows  # a pre-#317 database without the table: main hits stand
+        seen_ids = {row["id"] for row in rows}
+        merged = list(rows)
+        for row in extra:
+            if row["id"] not in seen_ids:
+                seen_ids.add(row["id"])
+                merged.append(row)
+        if limit is not None:
+            merged = merged[:limit]
+        return merged
 
     def _fts_rows_kept(
         self,
