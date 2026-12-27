@@ -72,11 +72,28 @@ pub(crate) fn nellbrain_home() -> Result<PathBuf, String> {
     // backwards-compat fallback through v0.0.13 series; removed in v0.0.14.
     // Matches brain/paths.py priority order — Python and Rust must agree on
     // the resolved path (v0.0.12-alpha.2 lesson).
-    if let Ok(home) = std::env::var("KINDLED_HOME") {
-        return Ok(PathBuf::from(home));
-    }
-    if let Ok(home) = std::env::var("NELLBRAIN_HOME") {
-        return Ok(PathBuf::from(home));
+    // #493: mirror brain/paths.py exactly — an empty value counts as unset
+    // (paths.py's `if v := env.get(...)` skips it) and a leading ~/ expands
+    // against the user's home (paths.py's Path(override).expanduser()).
+    // Accepting "" here resolved to a relative path, so the app and the
+    // bridge could silently use different homes.
+    for var in ["KINDLED_HOME", "NELLBRAIN_HOME"] {
+        if let Ok(raw) = std::env::var(var) {
+            let home = raw.trim();
+            if home.is_empty() {
+                continue;
+            }
+            if home == "~" {
+                if let Some(base) = dirs::home_dir() {
+                    return Ok(base);
+                }
+            } else if let Some(rest) = home.strip_prefix("~/") {
+                if let Some(base) = dirs::home_dir() {
+                    return Ok(base.join(rest));
+                }
+            }
+            return Ok(PathBuf::from(home));
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -203,7 +220,29 @@ fn write_app_config(config: AppConfig) -> Result<(), String> {
     }
     let serialized =
         serde_json::to_string_pretty(&config).map_err(|e| format!("serialize: {}", e))?;
-    std::fs::write(&path, serialized).map_err(|e| format!("write {}: {}", path.display(), e))
+    // #494: write atomically — a temp file in the same directory, fsync,
+    // then rename over the target. A plain fs::write truncates first, so an
+    // interrupted write left app_config.json unreadable (parse_app_config_at
+    // returns Err on invalid JSON). Mirrors brain/app_config.py, which
+    // writes this same file through the atomic write_json.
+    let tmp = path.with_file_name(format!("app_config.json.tmp-{}", std::process::id()));
+    let write_tmp = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        f.write_all(serialized.as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync {}: {}", tmp.display(), e))
+    })();
+    if let Err(e) = write_tmp {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replace {}: {}", path.display(), e)
+    })
 }
 
 /// Summary of one on-disk persona, surfaced to NellFace's boot picker.
@@ -483,6 +522,10 @@ async fn bridge_healthy(persona: &str) -> bool {
     let url = format!("http://127.0.0.1:{}/health", creds.port);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
+        // #492: never route this loopback call through a proxy — it carries
+        // the bridge's bearer token, and reqwest honours HTTP_PROXY by
+        // default, which would hand the token to the proxy.
+        .no_proxy()
         .build();
     let client = match client {
         Ok(c) => c,
@@ -1093,8 +1136,7 @@ async fn preflight_recover(
 
 /// Run `nell recover --persona <p> [--from <src>] [--force] [--dry-run] --json`
 /// and surface the raw `InitResult` to the frontend.
-#[tauri::command]
-async fn run_recover(app: tauri::AppHandle, args: RecoverArgs) -> Result<InitResult, String> {
+async fn run_recover_inner(app: tauri::AppHandle, args: RecoverArgs) -> Result<InitResult, String> {
     validate_persona_name(&args.persona)?;
     let started = std::time::Instant::now();
     let std_cmd = nell_command(&app)?;
@@ -1136,6 +1178,79 @@ async fn run_recover(app: tauri::AppHandle, args: RecoverArgs) -> Result<InitRes
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         exit_code: output.status.code().unwrap_or(-1),
     })
+}
+
+/// #410: stop the bridge cleanly for a recovery — the plain, identity-checked
+/// `nell supervisor stop` (which asks the bridge to shut down and watches
+/// until it is gone), NOT the --kill path and NOT recover's --force.
+async fn stop_bridge_cleanly(app: &tauri::AppHandle, persona: &str) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let std_cmd = nell_command(app)?;
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.args(["supervisor", "stop", "--persona", persona])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(240),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            let msg = format!("spawn nell supervisor stop: {}", e);
+            record_spawn_failure(app, "nell supervisor stop", None, Some(&msg), started);
+            return Err(msg);
+        }
+        Err(_) => {
+            record_spawn_failure(
+                app,
+                "nell supervisor stop",
+                None,
+                Some("recover_bridge_stop_timeout"),
+                started,
+            );
+            return Err("recover_bridge_stop_timeout".to_string());
+        }
+    };
+    if !output.status.success() {
+        record_spawn_failure(app, "nell supervisor stop", Some(&output), None, started);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "supervisor stop failed (exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The frontend's recover command (#410).
+///
+/// While the app is open its bridge is live, and `nell recover` refuses to
+/// run then (force=false) rather than race the bridge's forgetting pass —
+/// so the in-app "Restore now" path could never succeed. When the bridge is
+/// live this stops it cleanly first (`nell supervisor stop`), runs the
+/// recovery with force still false, then restarts the bridge — even when
+/// the recovery itself failed, so the user is not left bridgeless.
+#[tauri::command]
+async fn run_recover(app: tauri::AppHandle, args: RecoverArgs) -> Result<InitResult, String> {
+    validate_persona_name(&args.persona)?;
+    let stop_first = !args.dry_run && !args.force && bridge_healthy(&args.persona).await;
+    if stop_first {
+        stop_bridge_cleanly(&app, &args.persona).await?;
+    }
+    let persona = args.persona.clone();
+    let result = run_recover_inner(app.clone(), args).await;
+    if !stop_first {
+        return result;
+    }
+    match (result, ensure_bridge_running(app, persona).await) {
+        (Ok(r), Ok(())) => Ok(r),
+        (Ok(_), Err(e)) => Err(e),
+        (Err(e), _) => Err(e),
+    }
 }
 
 /// Resolve $KINDLED_HOME as a string for the frontend (e.g. to show the
