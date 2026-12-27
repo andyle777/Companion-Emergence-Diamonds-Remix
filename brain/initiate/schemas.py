@@ -51,6 +51,7 @@ StateName = Literal[
     "acknowledged_unclear",
     "unanswered",
     "dismissed",
+    "note",
 ]
 
 
