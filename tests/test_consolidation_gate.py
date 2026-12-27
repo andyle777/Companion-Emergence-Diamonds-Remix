@@ -11,6 +11,7 @@ Naming: synthetic user = Bob, persona = Canary, model = Claude. No real persona 
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import threading
 from dataclasses import replace
@@ -121,16 +122,26 @@ def test_c3_interior_continuity_reads_queue(persona):
 
 
 # --------------------------------------------------------------------------- C4
-def test_c4_reject_discards_no_side_effects(persona):
+def test_c4_reject_discards_and_records_the_drop(persona):
+    # #432 supersedes the old "no archive" pin: a dropped candidate is no
+    # longer silent — the drop is recorded in the consolidation archive so a
+    # rejected memory can be audited and recovered. Everything else about the
+    # reject stands: nothing is created, no graveyard entry, no edges.
     tmp, store, hebbian, queue = persona
-    queue.enqueue(_mem("dup content", "dream"), source="x")
+    cand = _mem("dup content", "dream")
+    queue.enqueue(cand, source="x")
     before = store.count(active_only=False)
     run_consolidation(
         store, persona_dir=tmp, hebbian=hebbian,
         classifier=_stub({"dup content": Decision("duplicate")}),
     )
     assert store.count(active_only=False) == before  # nothing created
-    assert not (tmp / _ARCHIVE_FILENAME).exists()  # no archive
+    archive = (tmp / _ARCHIVE_FILENAME).read_text()  # the drop IS archived (#432)
+    drops = [json.loads(line) for line in archive.splitlines() if line.strip()]
+    assert len(drops) == 1
+    assert drops[0]["reason"] == "consolidation_drop"
+    assert drops[0]["drop_reason"] == "duplicate_verdict"
+    assert drops[0]["dropped_candidate_id"] == cand.id
     assert not (tmp / "forgotten_memories.jsonl").exists()  # no grief graveyard entry
     edge_count = hebbian._conn.execute("SELECT COUNT(*) FROM hebbian_edges").fetchone()[0]
     assert edge_count == 0  # no edges created at all
@@ -345,40 +356,53 @@ def test_c7_merge_defers_when_target_missing(persona):
 
 
 # --------------------------------------------------------------------------- C8
-def test_c8_correction_promotes_and_links_weight5(persona):
+def test_c8_correction_replaces_the_target_in_place(persona):
+    # #723 supersedes the old promote-and-link pin: a correction acts ON its
+    # target row — the wrong version must not stay in recall alongside the
+    # corrected one. No second row, no correction_of link, no weight-5 edge.
     tmp, store, hebbian, queue = persona
     ref_id = store.create(_mem("the meeting is at 3pm", "conversation"))
-    queue.enqueue(_mem("actually the meeting is at 4pm", "dream"), source="x")
-    run_consolidation(
+    # Same type as the target: a target verdict only acts on a matchable type
+    # (a mismatched type promotes as new instead, as merge always did).
+    queue.enqueue(_mem("actually the meeting is at 4pm", "conversation"), source="x")
+    res = run_consolidation(
         store, persona_dir=tmp, hebbian=hebbian,
         classifier=_stub({
             "actually the meeting is at 4pm": Decision("correction", target_id=ref_id)
         }),
     )
-    hits = store.search_text("at 4pm")
-    assert len(hits) == 1  # kept as its own memory
-    new_id = hits[0].id
-    assert hits[0].metadata.get("correction_of") == ref_id
-    weight = dict(hebbian.neighbors(new_id)).get(ref_id)
-    assert weight == 5.0
+    assert res.corrections == 1
+    assert store.count(active_only=False) == 1  # the target row only, no new row
+    got = store.get(ref_id)
+    assert got.content == "actually the meeting is at 4pm"  # replaced in place
+    assert store.search_text("at 3pm") == []  # the wrong version is gone from recall
+    assert not got.metadata.get("correction_of")
+    edge_count = hebbian._conn.execute("SELECT COUNT(*) FROM hebbian_edges").fetchone()[0]
+    assert edge_count == 0  # no candidate row exists, so no edge is written
 
 
-def test_c8_weight5_over_preexisting_weak_edge(persona):
+def test_c8_continuation_folds_into_the_target_and_leaves_edges_alone(persona):
+    # #723, continuation half: the candidate's text folds into the target row
+    # in place; a pre-existing weak edge between the candidate id and the
+    # target is NOT raised to weight 5 (no candidate row is ever created).
     tmp, store, hebbian, queue = persona
     ref_id = store.create(_mem("part A of the story", "conversation"))
-    # Promote first so both ids exist, then seed a weak edge, then correct.
-    cand = _mem("part B continues the story", "dream")
+    cand = _mem("part B continues the story", "conversation")  # the target's type, so the verdict acts on it
     queue.enqueue(cand, source="x")
-    # pre-seed a weak edge between the (soon-to-exist) candidate id and ref
+    # pre-seed a weak edge between the candidate id and ref
     hebbian.strengthen(cand.id, ref_id, delta=0.5)
     assert dict(hebbian.neighbors(cand.id)).get(ref_id) == 0.5
-    run_consolidation(
+    res = run_consolidation(
         store, persona_dir=tmp, hebbian=hebbian,
         classifier=_stub({
             "part B continues the story": Decision("continuation", target_id=ref_id)
         }),
     )
-    assert dict(hebbian.neighbors(cand.id)).get(ref_id) == 5.0  # raised, not left at 0.5
+    assert res.continuations == 1
+    assert store.count(active_only=False) == 1  # folded into the target, no new row
+    got = store.get(ref_id)
+    assert "part A of the story" in got.content and "part B continues the story" in got.content
+    assert dict(hebbian.neighbors(cand.id)).get(ref_id) == 0.5  # left as it was, not raised
 
 
 # --------------------------------------------------------------------------- C9
