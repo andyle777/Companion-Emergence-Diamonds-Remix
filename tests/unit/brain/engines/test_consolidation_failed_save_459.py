@@ -446,26 +446,30 @@ def test_a_reappraise_item_item_failure_is_quarantined_and_the_rest_continue(per
 # ---------------------------------------------------------------------------
 
 
-def test_a_post_commit_failure_is_neither_requeued_nor_quarantined(persona, monkeypatch, caplog):
-    # C459-i
+def test_a_correction_is_neither_requeued_nor_quarantined(persona, monkeypatch, caplog):
+    # C459-i, as #723 leaves it: this case used to fail B's post-commit edge
+    # step (a correction then promoted B and linked it at weight 5). A
+    # correction now acts ON the target row — it replaces the target's
+    # content in place, creates no row and writes no edge — so there is no
+    # post-commit link step to fail. What C459-i still pins: the item is
+    # settled by its verdict, neither requeued nor quarantined, and a second
+    # run does not apply it twice.
     tmp, store, heb, queue = persona
     target = _mem("target memory")
     store.create(target)
-    mems = _enqueue(queue, A, B, C)
+    _enqueue(queue, A, B, C)
 
     def behaviour(cand):
         return Decision("correction", target_id=target.id) if cand.content == B else Decision("new")
 
-    monkeypatch.setattr(heb, "set_edge_weight", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("edge")))
     clf = Clf(behaviour)
     with caplog.at_level(logging.INFO):
-        _run(tmp, store, heb, clf)
+        res = _run(tmp, store, heb, clf)
 
-    assert _contents(store) == sorted([A, B, C, "target memory"])
+    assert res.corrections == 1 and res.failed == 0
+    assert _contents(store) == sorted([A, B, C])  # B lives in the target's row; "target memory" was replaced
+    assert store.get(target.id).content == B
     assert _queue_rows(queue) == [] and _quarantine(tmp) == [] and _unsettled(tmp) == []
-    named = [r.getMessage() for r in caplog.records if mems[B].id in r.getMessage()]
-    assert named and any(target.id in m for m in named)  # the lost link can be rebuilt from the log
-    monkeypatch.undo()
     _run(tmp, store, heb, clf)
     assert _contents(store).count(B) == 1
 
@@ -494,8 +498,12 @@ def test_a_failed_requeue_leaves_the_item_unsettled_and_the_next_run_handles_it(
     assert _contents(store) == sorted([A, B, C])
 
 
-def test_a_failed_quarantine_write_leaves_the_item_unsettled(persona, monkeypatch, caplog):
-    # C459-j (item failure, the quarantine append raises)
+def test_a_failed_quarantine_write_moves_the_item_to_the_damaged_file(persona, monkeypatch, caplog):
+    # C459-j (item failure, the quarantine append raises), as #510 leaves it:
+    # the old pin left the item unsettled, so the failed head blocked every
+    # later item on every tick. Now the entry is kept aside in the pending
+    # queue's damaged file, settled, and the rest of the batch proceeds; only
+    # if the damaged write ALSO fails does the item stay unsettled.
     tmp, store, heb, queue = persona
     mems = _enqueue(queue, A, B, C)
     _fail_create(monkeypatch, store, B, ValueError("bad value"))
@@ -510,7 +518,11 @@ def test_a_failed_quarantine_write_leaves_the_item_unsettled(persona, monkeypatc
     with caplog.at_level(logging.INFO):
         _run(tmp, store, heb, Clf())
 
-    assert B in [_label(e) for e in _unsettled(tmp)] and _quarantine(tmp) == []
+    assert _unsettled(tmp) == [] and _quarantine(tmp) == []
+    damaged = read_jsonl(tmp / "pending_candidates.damaged.jsonl")
+    assert [r["entry"]["content"] for r in damaged] == [B]  # kept aside, with both errors as evidence
+    assert "bad value" in damaged[0]["error"] and "I/O error" in damaged[0]["quarantine_error"]
+    assert _contents(store) == sorted([A, C])  # the item behind the failed head was still processed
     assert len(_errors_naming(caplog, mems[B])) >= 1 and "bravo" not in caplog.text
 
 
