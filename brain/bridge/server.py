@@ -513,20 +513,36 @@ class _StreamingProxy:
         chunks: list[str] = []
         for ev in chat_stream(messages, tools=tools, options=options):
             if isinstance(ev, TextDelta):
-                chunks.append(ev.text)
-                if not suppress:
-                    self._loop.call_soon_threadsafe(self._q.put_nowait, ev.text)
-            elif isinstance(ev, StreamDone):
-                if ev.content and not chunks:
-                    # No per-token deltas arrived (result-frame-only path
-                    # or EOF assistant-snapshot fallback). Queue the
-                    # content so the WS still emits at least one
-                    # reply_chunk frame — otherwise the chat bubble
-                    # renders empty until reopen. Bug surfaced in
-                    # v0.0.15-alpha.2; fix landed v0.0.16.1.
-                    chunks = [ev.content]
+                # #1040: an empty delta is not content — it must not count
+                # as "a piece arrived" when reconciling the final text.
+                if ev.text:
+                    chunks.append(ev.text)
                     if not suppress:
-                        self._loop.call_soon_threadsafe(self._q.put_nowait, ev.content)
+                        self._loop.call_soon_threadsafe(self._q.put_nowait, ev.text)
+            elif isinstance(ev, StreamDone):
+                joined = "".join(chunks)
+                if ev.content and ev.content != joined:
+                    if not joined:
+                        # No per-token deltas arrived (result-frame-only path
+                        # or EOF assistant-snapshot fallback). Queue the
+                        # content so the WS still emits at least one
+                        # reply_chunk frame — otherwise the chat bubble
+                        # renders empty until reopen. Bug surfaced in
+                        # v0.0.15-alpha.2; fix landed v0.0.16.1.
+                        chunks = [ev.content]
+                        if not suppress:
+                            self._loop.call_soon_threadsafe(self._q.put_nowait, ev.content)
+                    elif ev.content.startswith(joined):
+                        # #1040: the final content EXTENDS the streamed pieces
+                        # (chat_stream appends e.g. the work-limit note to the
+                        # result frame only). Reconcile: keep the final text
+                        # whole and stream just the missing tail, instead of
+                        # dropping the note from the shown and saved reply.
+                        chunks = [ev.content]
+                        if not suppress:
+                            self._loop.call_soon_threadsafe(
+                                self._q.put_nowait, ev.content[len(joined):]
+                            )
             elif isinstance(ev, StreamError):
                 raise ProviderError(ev.stage, ev.detail)
 
@@ -858,12 +874,16 @@ async def _sessions_active_body(task: asyncio.Future) -> AsyncIterator[bytes]:
 def _chat_error_code(exc: BaseException) -> str:
     """Stable client code for a failed chat turn (#246): ``auth_expired`` when the
     failing call's own text is an auth failure, ``model_unavailable`` (#440) when the
-    CLI rejected the model, else the generic ``provider_failed``. Auth wins."""
+    CLI rejected the model, ``storage_error`` (#895) when the failure is the local
+    store (a locked/corrupt database, a full or failing disk), else the generic
+    ``provider_failed``. Auth wins."""
     text = str(exc)
     if provider_auth.is_auth_failure(text):
         return "auth_expired"
     if model_error.is_model_rejection(text):
         return "model_unavailable"
+    if isinstance(exc, (sqlite3.DatabaseError, OSError)):
+        return "storage_error"
     return "provider_failed"
 
 
