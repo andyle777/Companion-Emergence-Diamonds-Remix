@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   installSupervisorService,
+  parseMigrationReport,
   runInit,
   runMigrate,
   writeAppConfig,
@@ -8,6 +9,7 @@ import {
   type InitArgs,
   type InitResult,
   type MigrateSource,
+  type MigrationReport,
 } from "../appConfig";
 import { getClientPlatform, platformLabel } from "../platform";
 import { stopBridgeThen } from "../hooks/useRestartBridge";
@@ -83,6 +85,12 @@ export function Wizard({ onDone }: Props) {
     ok: boolean;
     output: string;
     error: string;
+    /** #898: the migration report as its own field, parsed from the
+     *  command's stdout BEFORE the service/CLI trailers are appended, and
+     *  held here so the summary (incl. skipped memories) stays viewable
+     *  on the installing step instead of being parsed out of the
+     *  trailer-terminated output text. */
+    report: MigrationReport | null;
   } | null>(null);
   // Explanation from the nell-shortcut step when it did not succeed on Linux/Windows; shown on the
   // final step so it is not lost when the install pane advances (#408).
@@ -165,8 +173,9 @@ export function Wizard({ onDone }: Props) {
     return { serviceTrailer, cliTrailer, cliNotice: cli.notice };
   }
 
-  async function runInstall() {
+  async function runInstall(force = false) {
     setCliNotice(null);
+    setInstallResult(null);
     setStep("installing");
     // emergence-kit takes the new auto-importer path: ``nell migrate
     // --source emergence-kit --install-as <name>`` builds the persona
@@ -190,13 +199,14 @@ export function Wizard({ onDone }: Props) {
           persona: personaName,
           source: "companion-emergence",
           input_dir: state.migrateFromPath,
-          force: false,
+          force,
         });
         if (!result.success) {
           setInstallResult({
             ok: false,
             output: result.stdout,
             error: result.stderr || `exit ${result.exit_code}`,
+            report: null,
           });
           return;
         }
@@ -207,12 +217,19 @@ export function Wizard({ onDone }: Props) {
         });
         const { serviceTrailer, cliTrailer, cliNotice: notice } = await runPostInstall(personaName);
         setCliNotice(notice);
+        const report = parseMigrationReport(result.stdout);
         setInstallResult({
           ok: true,
           output: result.stdout + serviceTrailer + cliTrailer,
           error: "",
+          report,
         });
-        setTimeout(() => setStep("ready"), 1200);
+        // #898: when the import left memories out, hold the summary step
+        // until the user presses Continue — auto-advancing after 1200 ms
+        // made the skipped counts effectively invisible.
+        if (!report || report.memories_skipped.length === 0) {
+          setTimeout(() => setStep("ready"), 1200);
+        }
         return;
       }
 
@@ -223,7 +240,7 @@ export function Wizard({ onDone }: Props) {
         voice_template: state.voiceTemplate,
         migrate_from:
           state.mode === "migrate" && !useEmergenceKitMigrator ? state.migrateFromPath : null,
-        force: false,
+        force,
         model: wizardInitModel(state.chatModel),
       };
 
@@ -234,13 +251,14 @@ export function Wizard({ onDone }: Props) {
           persona: state.personaName,
           source: "emergence-kit",
           input_dir: state.migrateFromPath,
-          force: false,
+          force,
         });
         if (!migrateResult.success) {
           setInstallResult({
             ok: false,
             output: migrateResult.stdout,
             error: migrateResult.stderr || `exit ${migrateResult.exit_code}`,
+            report: null,
           });
           return;
         }
@@ -266,6 +284,7 @@ export function Wizard({ onDone }: Props) {
           ok: false,
           output: result.stdout,
           error: result.stderr || `exit ${result.exit_code}`,
+          report: null,
         });
         return;
       }
@@ -276,17 +295,22 @@ export function Wizard({ onDone }: Props) {
       });
       const { serviceTrailer, cliTrailer, cliNotice: notice } = await runPostInstall(state.personaName);
       setCliNotice(notice);
+      const report = parseMigrationReport(result.stdout);
       setInstallResult({
         ok: true,
         output: result.stdout + serviceTrailer + cliTrailer,
         error: "",
+        report,
       });
       // Brief pause so the user reads the install summary, then move
       // to the verification step which polls /persona/state until the
-      // brain is fully alive.
-      setTimeout(() => setStep("ready"), 1200);
+      // brain is fully alive. #898: if the import skipped memories, hold
+      // here until Continue instead — the summary must not scroll past.
+      if (!report || report.memories_skipped.length === 0) {
+        setTimeout(() => setStep("ready"), 1200);
+      }
     } catch (e) {
-      setInstallResult({ ok: false, output: "", error: errString(e) });
+      setInstallResult({ ok: false, output: "", error: errString(e), report: null });
     }
   }
 
@@ -415,7 +439,9 @@ export function Wizard({ onDone }: Props) {
           step={stepNum.installing}
           totalSteps={totalSteps}
           result={installResult}
-          onRetry={runInstall}
+          onRetry={() => void runInstall(false)}
+          onForceRetry={() => void runInstall(true)}
+          onContinue={() => setStep("ready")}
           onBack={() => {
             setInstallResult(null);
             setStep("review");
