@@ -36,11 +36,27 @@ export async function readAppConfig(): Promise<AppConfig> {
   }
 }
 
+function hasTauriRuntime(): boolean {
+  const w = typeof window === "undefined" ? undefined : window as unknown as Record<string, unknown>;
+  return Boolean(w && ("__TAURI_INTERNALS__" in w || "__TAURI__" in w));
+}
+
 export async function writeAppConfig(config: AppConfig): Promise<void> {
   try {
     await invoke("write_app_config", { config });
   } catch (e) {
-    console.warn("[appConfig] write_app_config failed (browser mode?):", e);
+    // Browser dev mode (no Tauri) has nowhere to persist to — warn and
+    // resolve, like readAppConfig's fallback above.
+    if (!hasTauriRuntime()) {
+      console.warn("[appConfig] write_app_config failed (browser mode?):", e);
+      return;
+    }
+    // #181: a failed write must NOT look like success. The old catch
+    // swallowed every failure, so callers' optimistic UI state (toggles,
+    // the selected persona) silently diverged from app_config.json on
+    // disk and reverted on restart. Rethrow so the caller can roll back
+    // and tell the user.
+    throw e;
   }
 }
 
@@ -92,6 +108,28 @@ export interface MigrationReport {
   bytes_copied: number;
   elapsed_seconds: number;
   personality_copied?: boolean;
+}
+
+/**
+ * Find the migration report in a migrate/init stdout (#898). The report is
+ * one JSON line of the command's own output, but callers append trailer
+ * lines after it (service/CLI install notes), so the LAST line is usually
+ * a trailer, not the report — scan every line and take the last one that
+ * parses as a MigrationReport.
+ */
+export function parseMigrationReport(stdout: string): MigrationReport | null {
+  let found: MigrationReport | null = null;
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (obj && obj.kind === "MigrationReport") found = obj as unknown as MigrationReport;
+    } catch {
+      /* not JSON — keep scanning */
+    }
+  }
+  return found;
 }
 
 // ---------------------------------------------------------------------------
