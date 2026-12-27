@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,7 +35,7 @@ from brain.utils.atomic_write import fsync_dir, save_with_backup_text
 from brain.utils.file_lock import file_lock
 from brain.utils.file_ops import delete_file, list_dir, stat_path
 from brain.utils.log_throttle import warn_throttled
-from brain.utils.time import lenient_utc
+from brain.utils.time import lenient_utc, too_far_ahead
 
 logger = logging.getLogger(__name__)
 
@@ -437,8 +437,8 @@ def read_archive(persona_dir: Path, session_id: str) -> list[dict]:
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _latest_user_ts_in_file(path: Path) -> datetime | None:
-    """The ``ts`` of the last ``speaker == "user"`` row of one conversation file (the last in file order), or None.
+def _latest_user_ts_in_file(path: Path, counts: Callable[[datetime], bool]) -> datetime | None:
+    """The ``ts`` of the last ``speaker == "user"`` row of one conversation file (the last in file order) that ``counts``, or None.
 
     The file is read from its end backwards and the read stops at that row (``iter_jsonl_reversed``), so only a file with no
     user row, or whose last user row sits near its start, is read to its start. A user row whose ``ts`` does not parse is
@@ -456,11 +456,12 @@ def _latest_user_ts_in_file(path: Path) -> datetime | None:
                     exc_info=False,
                 )
                 continue
-            return ts
+            if counts(ts):
+                return ts
     return None
 
 
-def _latest_user_ts_in_active_files(persona_dir: Path) -> datetime | None:
+def _latest_user_ts_in_active_files(persona_dir: Path, counts: Callable[[datetime], bool]) -> datetime | None:
     try:
         session_ids = list_active_sessions(persona_dir)
     except OSError:
@@ -474,13 +475,13 @@ def _latest_user_ts_in_active_files(persona_dir: Path) -> datetime | None:
             path = _session_path(persona_dir, session_id)  # the folder exists (it was just listed): nothing is created
         except ValueError:
             continue  # a file name that is not a session id is not a session buffer
-        ts = _latest_user_ts_in_file(path)
+        ts = _latest_user_ts_in_file(path, counts)
         if ts is not None and (latest is None or ts > latest):
             latest = ts
     return latest
 
 
-def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> datetime | None:
+def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str, counts: Callable[[datetime], bool]) -> datetime | None:
     """The latest user ``ts`` of one archived session: its files from the last backwards, stopping at the first that holds one."""
     try:
         files = _archive_read_order(persona_dir, session_id)
@@ -491,7 +492,7 @@ def _latest_user_ts_in_session_archive(persona_dir: Path, session_id: str) -> da
         )
         return None
     for path in reversed(files):
-        ts = _latest_user_ts_in_file(path)
+        ts = _latest_user_ts_in_file(path, counts)
         if ts is not None:
             return ts
     return None
@@ -543,7 +544,7 @@ def archived_files_written_since(persona_dir: Path, since: datetime) -> list[Pat
     return out
 
 
-def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> datetime | None:
+def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None, counts: Callable[[datetime], bool]) -> datetime | None:
     """The later of ``best`` (the newest user ``ts`` already found, None for none) and the newest archived user ``ts``."""
     # Not ``_archived_conversations_dir``: it creates the folder. A missing folder lists as [].
     folder = persona_dir / "archived_conversations"
@@ -581,13 +582,13 @@ def _latest_user_ts_in_archive(persona_dir: Path, best: datetime | None) -> date
     for mtime, session_id in visits:
         if best is not None and best >= mtime:
             break  # no later session can hold a turn newer than the best found, so no further file is opened
-        ts = _latest_user_ts_in_session_archive(persona_dir, session_id)
+        ts = _latest_user_ts_in_session_archive(persona_dir, session_id, counts)
         if ts is not None and (best is None or ts > best):
             best = ts
     return best
 
 
-def last_user_turn_ts(persona_dir: Path) -> datetime | None:
+def last_user_turn_ts(persona_dir: Path, *, now: datetime | None = None) -> datetime | None:
     """The ``ts`` (aware, UTC) of the user's last turn, from the conversation files, or None when no file holds one.
 
     Every conversation file is read from its end backwards to its last ``speaker == "user"`` row (``_latest_user_ts_in_file``).
@@ -597,8 +598,22 @@ def last_user_turn_ts(persona_dir: Path) -> datetime | None:
     a user turn, the walk ending as soon as the best ``ts`` found (the active one included) is not older than the next
     session's last-file modification time, so the read is bounded with no window constant. The answer is the later of the
     active files' and the archive's newest user ``ts``. A naive ``ts`` means UTC. Reads only: no folder is created.
+
+    A turn saved while the computer's clock ran ahead of ``now`` (``too_far_ahead``; default: the current time) is not the last
+    one: it would be until its date has passed, and hide every turn written since in another conversation (#1025). It is the
+    answer only when there is no other turn: the user did write, None would say they never have.
     """
-    return _latest_user_ts_in_archive(persona_dir, _latest_user_ts_in_active_files(persona_dir))
+    now = now or datetime.now(UTC)
+    ahead: list[datetime] = []
+
+    def counts(ts: datetime) -> bool:
+        if too_far_ahead(ts, now):
+            ahead.append(ts)
+            return False
+        return True
+
+    best = _latest_user_ts_in_archive(persona_dir, _latest_user_ts_in_active_files(persona_dir, counts), counts)
+    return best or max(ahead, default=None)
 
 
 def last_conversation_turns(persona_dir: Path) -> list[dict]:
@@ -629,8 +644,10 @@ def last_conversation_turns(persona_dir: Path) -> list[dict]:
         None,
     )
     if newest is None:  # its archive was last written at or after that turn, so no older one is opened
-        written = {parsed[0] for p in archived_files_written_since(persona_dir, last) if (parsed := _archived_file_session(p.name))}
-        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid) == last), "")
+        # (unless the turn was saved while the clock ran ahead: the archive can have been written under the right one, #1025)
+        since = last if last <= datetime.now(UTC) else _EPOCH
+        written = {parsed[0] for p in archived_files_written_since(persona_dir, since) if (parsed := _archived_file_session(p.name))}
+        newest = next((sid for sid in written if _latest_user_ts_in_session_archive(persona_dir, sid, lambda ts: ts == last)), "")
     rows = [row for _, path in sorted(archived.get(newest, [])) for row in read(path)] + active.get(newest, [])
     turns = {
         (str(row.get("ts")), row["speaker"], row["text"]): row
@@ -682,6 +699,53 @@ def write_archive_marker(persona_dir: Path, session_id: str, key: str) -> None:
         fsync_dir(path.parent)
 
 
+def _archive_journal_path(persona_dir: Path, session_id: str) -> Path:
+    """The pre-append journal of an in-flight ``archive_once`` batch (#605):
+    ``<sid>.archive_journal`` beside the commit marker. A non-``.jsonl`` name
+    so the session/segment globs never pick it up."""
+    _validate_session_id(session_id)
+    return _archived_conversations_dir(persona_dir) / f"{session_id}.archive_journal"
+
+
+def _write_archive_journal(persona_dir: Path, session_id: str, key: str, records: list[dict]) -> None:
+    """Record the batch (key + full records) BEFORE its append, fsynced, so a
+    crash between the append and the commit marker can be told apart from a
+    batch that never landed."""
+    write_json(
+        _archive_journal_path(persona_dir, session_id),
+        {"key": key, "records": records},
+        indent=None,
+        fsync=True,
+    )
+
+
+def _read_archive_journal(persona_dir: Path, session_id: str) -> dict | None:
+    """The journaled batch ({key, records}) of an interrupted ``archive_once``,
+    or None when there is none (or it is unreadable/malformed)."""
+    data = read_json(_archive_journal_path(persona_dir, session_id), default=lambda: None, expect=dict)
+    if not isinstance(data, dict) or not isinstance(data.get("key"), str) or not isinstance(data.get("records"), list):
+        return None
+    return data
+
+
+def _clear_archive_journal(persona_dir: Path, session_id: str) -> None:
+    delete_file(_archive_journal_path(persona_dir, session_id))
+
+
+def _archive_tail_matches(persona_dir: Path, session_id: str, records: list[dict]) -> bool:
+    """Whether the archive's last ``len(records)`` records are exactly
+    ``records`` (by turn identity, in order): proof a journaled append landed."""
+    if not records:
+        return True
+    try:
+        archived = read_archive(persona_dir, session_id)
+    except Exception:  # noqa: BLE001 - an unreadable archive proves nothing
+        return False
+    if len(archived) < len(records):
+        return False
+    return [turn_identity(r) for r in archived[-len(records) :]] == [turn_identity(r) for r in records]
+
+
 def turn_identity(t: dict) -> tuple:
     """A stable identity for a buffer turn, used to match archived turns against
     a re-read buffer (race-safe rewrite). (ts, speaker, text) is unique enough;
@@ -715,15 +779,49 @@ def archive_once(persona_dir: Path, session_id: str, records: list[dict], *, new
     identity, so two byte-identical raw turns are always both archived (or both re-archived on a true
     partial-write retry), never silently collapsed (L2). Returns the byte count written, or ``1`` as a
     skip sentinel (a proven-already-archived batch; still ``> 0`` for the caller's write-verify). An
-    empty batch writes nothing and returns 0. A crash between the append and the marker write repeats
-    the batch on the retry (repeats, never a missing row)."""
+    empty batch writes nothing and returns 0. A crash between the append and the marker write is
+    recovered from the pre-append journal (#605): the next call proves the landed batch from the
+    archive's tail, writes its marker, and never appends those turns again — even when the retry's
+    batch differs (a new turn joined the buffer) and its key no longer matches."""
     if not records:
         return 0
     key = _archive_batch_key(records, new_gen)
+    to_append = records
+    journal = _read_archive_journal(persona_dir, session_id)
+    if journal is not None:
+        # #605: a previous archive_once was interrupted. Recover its batch
+        # before doing anything with this one.
+        journal_records: list[dict] = journal["records"]
+        if read_archive_marker(persona_dir, session_id) == journal["key"]:
+            _clear_archive_journal(persona_dir, session_id)  # it completed; only the clear was lost
+            journal = None
+        elif _archive_tail_matches(persona_dir, session_id, journal_records):
+            # Its append landed but its marker did not: the batch is archived
+            # exactly once. Prove it with the marker, clear the journal, and
+            # drop the journaled prefix from this call's batch (a retry whose
+            # buffer gained a turn rebuilds a different key over the same
+            # turns — without this they would be appended a second time).
+            write_archive_marker(persona_dir, session_id, journal["key"])
+            _clear_archive_journal(persona_dir, session_id)
+            journal = None
+            if [turn_identity(r) for r in records[: len(journal_records)]] == [
+                turn_identity(r) for r in journal_records
+            ]:
+                to_append = records[len(journal_records) :]
+        else:
+            # Its append never landed (the crash came first): nothing to
+            # recover, the journal is simply stale.
+            _clear_archive_journal(persona_dir, session_id)
+            journal = None
     if read_archive_marker(persona_dir, session_id) == key:
         return 1  # proven already archived this pass -> skip append (no dup, no loss)
-    n = append_archive(persona_dir, session_id, records)
+    if not to_append:
+        write_archive_marker(persona_dir, session_id, key)
+        return 1
+    _write_archive_journal(persona_dir, session_id, key, records)
+    n = append_archive(persona_dir, session_id, to_append)
     write_archive_marker(persona_dir, session_id, key)
+    _clear_archive_journal(persona_dir, session_id)
     return n
 
 
@@ -761,11 +859,26 @@ def acquire_compaction_lock(
         reap = False
         holder = read_json(path, default=dict, expect=dict)  # empty/torn payload (or unreadable): not alive
         try:
+            decided_stat = path.stat()
+            decided_sig = (decided_stat.st_ino, decided_stat.st_mtime_ns, decided_stat.st_size)
+        except OSError:
+            decided_sig = None
+        try:
             holder_pid = int(holder.get("pid", -1))
         except (TypeError, ValueError):
             holder_pid = -1
         holder_token = holder.get("token") if isinstance(holder.get("token"), str) else None
-        if holder_pid <= 0 or not process_identity.holder_alive(holder_pid, holder_token):
+        if holder_pid <= 0:
+            # #491: an empty/torn payload is what a JUST-CREATED lock looks like
+            # between its O_EXCL create and its payload write — reaping it on
+            # sight unlinks a live holder. Only an empty lock that is also
+            # stale by mtime (a creator that died mid-create) may be reaped.
+            try:
+                if datetime.now(UTC).timestamp() - path.stat().st_mtime > stale_s:
+                    reap = True
+            except OSError:
+                reap = False
+        elif not process_identity.holder_alive(holder_pid, holder_token):
             reap = True
         else:
             try:
@@ -775,6 +888,19 @@ def acquire_compaction_lock(
             except OSError:
                 reap = False
         if not reap:
+            return False
+        # #491: re-verify the file is still the one the reap decision was made
+        # on. Another contender may have reaped it first and installed a fresh
+        # live lock; unlinking now would remove THAT lock and leave two
+        # holders. A changed signature (or changed payload) aborts the reap.
+        try:
+            now_stat = path.stat()
+            now_sig = (now_stat.st_ino, now_stat.st_mtime_ns, now_stat.st_size)
+        except OSError:
+            return False
+        if decided_sig is not None and now_sig != decided_sig:
+            return False
+        if read_json(path, default=dict, expect=dict) != holder:
             return False
         # Reap and re-acquire. unlink+re-create (not a plain overwrite) so two
         # racers can't both believe they won — the O_EXCL re-create arbitrates.
@@ -809,6 +935,16 @@ def read_session_after(persona_dir: Path, session_id: str, after_ts: str | None)
         return turns
     if cutoff.tzinfo is None:
         cutoff = cutoff.replace(tzinfo=UTC)
+    if too_far_ahead(cutoff, datetime.now(UTC)):
+        # #1027: the cursor was written while the clock ran ahead; once the
+        # clock is corrected, every real turn is EARLIER than it and would be
+        # skipped forever. Discard a future-dated cursor (the stopgap the
+        # issue allows) and re-extract from the start — dedupe, not loss.
+        logger.warning(
+            "read_session_after: cursor %s for session %s is in the future; discarding it and returning every turn",
+            after_ts, session_id,
+        )
+        return turns
     out: list[dict] = []
     for t in turns:
         raw = t.get("ts")
