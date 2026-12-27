@@ -340,6 +340,14 @@ def test_climax_reset_folds_the_memorys_own_emotions_first_then_resets_short_onl
     _fold(plain, _event("commit", _at(1), event_emotions, "c", climax=0.0))
     reset = _climax_state()
     _fold(reset, _event("commit", _at(1), event_emotions, "c", climax=8.0))
+    # #567: the reset is deferred — the fold that reaches the threshold leaves the folded
+    # short averages (climax included) exactly as the plain fold left them, so the climax
+    # is visible in the short averages / body state until the next fold.
+    for name in event_emotions:
+        assert reset.emotions[name].short.avg == plain.emotions[name].short.avg
+    assert reset.emotions["climax"].short.avg == 8.0
+    # The NEXT fold applies the reset first (an emotionless commit folds nothing of its own).
+    _fold(reset, _event("commit", _at(2), {}, "n"))
     for name, expected in (
         ("arousal", max(0.5, plain.emotions["arousal"].short.avg * 0.2)),
         ("desire", plain.emotions["desire"].short.avg * 0.6),
@@ -348,7 +356,6 @@ def test_climax_reset_folds_the_memorys_own_emotions_first_then_resets_short_onl
         ("climax", 0.0),
     ):
         assert reset.emotions[name].short.avg == pytest.approx(expected)
-    assert plain.emotions["climax"].short.avg == 8.0  # the memory's own climax entry was folded, then cleared by the reset
     for name in event_emotions:
         assert reset.emotions[name].long.avg == plain.emotions[name].long.avg
         assert reset.emotions[name].short.weight == plain.emotions[name].short.weight
@@ -594,6 +601,10 @@ def test_the_climax_reset_still_applies_to_a_commit_whose_record_is_not_kept() -
     state = eu.EngineState()
     _fold(state, _event("commit", created, {"arousal": 9.0}, "m", climax=8.0), now)
     assert "m" not in state.repeats
+    # #567: the reset is owed, not yet applied — it lands at the start of the next fold,
+    # even though this commit's own record was not kept.
+    assert state.climax_reset_pending
+    _fold(state, _event("commit", now, {}, "n"), now)
     expected = max(dev_constants.EMOTION_CLIMAX_AROUSAL_FLOOR, 9.0 * dev_constants.EMOTION_CLIMAX_AROUSAL_FACTOR)
     assert _short(state, "arousal") == pytest.approx(expected)
 
@@ -932,6 +943,9 @@ def test_resolve_emotions_signed_keeps_the_sign() -> None:
 def test_a_climax_of_exactly_the_threshold_resets() -> None:
     state = _climax_state()
     _fold(state, _event("commit", _at(1), {"arousal": 6.0, "climax": 7.0}, "c", climax=dev_constants.EMOTION_CLIMAX_THRESHOLD))
+    # #567: the reset is deferred to the next fold — the reaching fold leaves the climax visible.
+    assert state.emotions["climax"].short.avg == 7.0
+    _fold(state, _event("commit", _at(2), {}, "n"))
     assert state.emotions["climax"].short.avg == 0.0
 
 
