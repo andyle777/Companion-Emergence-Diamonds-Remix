@@ -63,10 +63,10 @@ def _make_buffer_file(persona_dir: Path, n_turns: int = 15) -> list[dict]:
     rows = []
     for i in range(n_turns):
         rows.append({
-            "id": f"m-{i}",
-            "role": "user",
+            "session_id": "main",
+            "speaker": "user",
             "ts": f"2026-05-{(i % 28) + 1:02d}T12:00:00Z",
-            "content": f"this is turn number {i} about various topics",
+            "text": f"this is turn number {i} about various topics",
         })
     import json as _json
     (convs / "main.jsonl").write_text(
@@ -87,8 +87,8 @@ def test_run_supplementary_backfill_completes_at_current_schema_version(tmp_path
     _state(tmp_path, version="0.0.28-alpha.1", status="complete")
 
     # Stub detector: returns one topic_affinity candidate grounded in the first turn
-    first_content = rows[0]["content"]
-    first_id = rows[0]["id"]
+    first_content = rows[0]["text"]
+    first_id = f"{rows[0]['session_id']}:{rows[0]['ts']}"
 
     def stub_detector(*, buffer_slice, reply_text):
         return DetectorOutput(
@@ -192,7 +192,8 @@ def test_supplementary_preserves_prior_completion_record(tmp_path):
         "last_cursor": "turn_xyz", "schema_version": "0.0.28-alpha.1",
     }))
 
-    first_content, first_id = rows[0]["content"], rows[0]["id"]
+    first_content = rows[0]["text"]
+    first_id = f"{rows[0]['session_id']}:{rows[0]['ts']}"
 
     def stub_detector(*, buffer_slice, reply_text):
         return DetectorOutput(
