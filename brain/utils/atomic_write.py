@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import logging
 import os
 import re
 import secrets
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import BinaryIO
 
 from brain.utils.file_ops import replace_file, retry_transient
+
+logger = logging.getLogger(__name__)
 
 
 def _copy_for_backup(src: Path, dst: Path) -> bool:
@@ -185,6 +188,19 @@ def _save_payload(
     rotated before the publish, and ``backup_mode`` (when given) is set on every rotated backup (a token file's
     backups must never be wider than the file). The bytes writer uses none of the chain.
     """
+    if path.is_symlink() and not path.exists():
+        # #972: the path is a link to a missing target. The readers treat that
+        # as "no file" (the state restarts from defaults), but the replace
+        # below would silently swap the link itself for a fresh regular file,
+        # destroying the link with nothing logged. Skip the save and say so;
+        # the state stays unsaved until the link is repaired or removed.
+        logger.warning(
+            "atomic_write: not saving %s: it is a symlink to a missing target (%s); "
+            "the save is skipped so the link is not silently replaced",
+            path,
+            os.readlink(path),
+        )
+        return
     bak1 = path.with_name(f"{path.name}.bak1")
     with _temp_scope(path) as (new_path, bak1_new):
         write_temp(new_path)
@@ -364,13 +380,22 @@ def save_stream_atomic(
 def save_blob_once(target: Path, data: bytes) -> None:
     """Write a content-addressed blob once: the one writer shared by ``brain.images`` and ``brain.file_store``.
 
-    The name is the content's hash, so a target that already exists holds these bytes and nothing is written (dedup by
-    name). Otherwise the bytes are saved atomically; if that fails but the target now exists, a concurrent writer of
+    The name is the content's hash, so a target that already exists AND holds these bytes is left alone (dedup by
+    name); an existing target holding different bytes is a damaged blob and is rewritten (#500). Otherwise the bytes are saved atomically; if that fails but the target now exists, a concurrent writer of
     the same content won the race (identical concurrent uploads end with one complete file and no error, b557882d) and
     this is success; any other failure is re-raised with no temp left behind.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
+        # #500: an existing name is only a dedup hit when the bytes on disk
+        # ARE these bytes. A truncated/corrupted blob left by an earlier
+        # crash must be repaired, not trusted forever.
+        try:
+            if target.read_bytes() == data:
+                return
+        except OSError:
+            pass  # unreadable: fall through and rewrite atomically
+        save_bytes_atomic(target, data)
         return
     try:
         save_bytes_atomic(target, data)
