@@ -34,6 +34,13 @@ __all__ = [
 
 #: The one word split (runs of ASCII letters and digits): the keyword search's,
 #: the known-names matcher's and the forgotten-memory search's (S102).
+#: #317 note: this stays ASCII on purpose — the known-names keying design
+#: (tests/unit/brain/memory/test_non_latin_names.py, B1/S1) pins how
+#: non-Latin names are keyed by their ASCII runs, and the chat recall
+#: selector's tokens must stay a subset of these words
+#: (test_word_boundary_agrees_with_the_recall_selector). The Unicode-aware
+#: split for keyword SEARCH lives in the search tokenizers
+#: (store._to_fts_match and the search_memories tool), not here.
 WORD_RE = re.compile(r"[A-Za-z0-9]+")
 #: The apostrophes the contraction rules recognise (straight and curly).
 APOSTROPHES: tuple[str, ...] = ("'", "’")
