@@ -42,6 +42,7 @@ def test_the_half_life_is_in_the_engines_table_and_the_baseline_reads_it_from_th
     assert baseline.decay_half_life_days == dev_constants.EMOTION_HALF_LIFE_DAYS[name]
 
 
+@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
 def test_the_four_baseline_entries_take_their_half_life_from_the_table_and_hold_no_literal_of_their_own():
     """One source: each of the four `Emotion(...)` calls in the baseline passes `EMOTION_HALF_LIFE_DAYS[<name>]`, not a number."""
     import ast
