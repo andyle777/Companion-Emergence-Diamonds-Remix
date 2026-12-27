@@ -24,6 +24,30 @@ DEFAULT_SOUL_THRESHOLD = 8
 
 _SOUL_CANDIDATES_FILENAME = "soul_candidates.jsonl"
 
+# The one pending status (#516): every writer writes it and every reader filters
+# on it. OG rows (and rows migrated before the rename) carry the legacy
+# "pending"; `normalize_candidate_status` maps it onto this one on load.
+PENDING_STATUS = "auto_pending"
+LEGACY_PENDING_STATUS = "pending"
+
+
+def normalize_candidate_status(status: object) -> str:
+    """A candidate row's status with the legacy OG ``pending`` read as ``auto_pending`` (#516).
+
+    A missing status defaults to pending, as the readers have always assumed.
+    Any other value passes through unchanged (terminal statuses stay terminal).
+    """
+    if status is None or status == LEGACY_PENDING_STATUS:
+        return PENDING_STATUS
+    return str(status)
+
+
+def normalize_candidate_row(record: dict) -> dict:
+    """``record`` with its status normalised in place (#516); returns the record."""
+    if isinstance(record, dict) and "status" in record:
+        record["status"] = normalize_candidate_status(record.get("status"))
+    return record
+
 
 def _soul_candidates_path(persona_dir: Path) -> Path:
     return persona_dir / _SOUL_CANDIDATES_FILENAME
@@ -64,7 +88,7 @@ def queue_soul_candidate(
         "importance": item.importance,
         "session_id": session_id,
         "queued_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "status": "auto_pending",
+        "status": PENDING_STATUS,
     }
     # Audit 2026-05-07 P2-2: the append takes the same exclusive file lock the review path holds for its
     # read-modify-rewrite cycle, so candidates queued between review's read and replace are not dropped;
@@ -88,5 +112,9 @@ def is_soul_candidate_queued(persona_dir: Path, *, session_id: str, text: str) -
 
 
 def list_soul_candidates(persona_dir: Path) -> list[dict]:
-    """Read all candidates from soul_candidates.jsonl, skipping malformed lines."""
-    return read_jsonl(_soul_candidates_path(persona_dir), recover=Recovery.RAISE)
+    """Read all candidates from soul_candidates.jsonl, skipping malformed lines.
+
+    Legacy ``pending`` statuses are normalised to ``auto_pending`` on load (#516),
+    so rows migrated before the rename are visible to every reader.
+    """
+    return [normalize_candidate_row(r) for r in read_jsonl(_soul_candidates_path(persona_dir), recover=Recovery.RAISE)]
