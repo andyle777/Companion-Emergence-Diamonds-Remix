@@ -459,23 +459,29 @@ def likely_duplicates(
 ) -> list[tuple[str, str, float]]:
     """Pairs of tests (keys ``path::qualname``) whose normalised bodies match at least ``threshold``."""
     found = []
-    seen: set[frozenset[str]] = set()
+    # #970: no per-pair ``seen`` set — it retained every compared pair,
+    # including the quick-ratio rejects, so memory grew with the number of
+    # pairs (~13M on PR #881) instead of with the number of tests. The only
+    # repeat a pair can have is the reverse direction, when a key sits in
+    # both dicts (the pool includes the new tests' own files): tracking the
+    # new tests already finished as the outer side suppresses exactly those
+    # reverses, in the same order the frozenset set did, with memory
+    # proportional to the number of new tests.
+    finished: set[str] = set()
     for a, a_tokens in new.items():
-        if len(a_tokens) < min_tokens:
-            continue
-        for b, b_tokens in pool.items():
-            pair = frozenset((a, b))
-            if a == b or pair in seen or len(b_tokens) < min_tokens:
-                continue
-            seen.add(pair)
-            # a is the new body, b the pool body: ratio() is not symmetric, so the order is fixed. The two quick
-            # ratios are upper bounds of ratio(), so a pair under either can't reach the threshold.
-            sm = difflib.SequenceMatcher(None, a_tokens, b_tokens, autojunk=False)
-            if sm.real_quick_ratio() < threshold or sm.quick_ratio() < threshold:
-                continue
-            ratio = sm.ratio()
-            if ratio >= threshold:
-                found.append((a, b, ratio))
+        if len(a_tokens) >= min_tokens:
+            for b, b_tokens in pool.items():
+                if a == b or b in finished or len(b_tokens) < min_tokens:
+                    continue
+                # a is the new body, b the pool body: ratio() is not symmetric, so the order is fixed. The two quick
+                # ratios are upper bounds of ratio(), so a pair under either can't reach the threshold.
+                sm = difflib.SequenceMatcher(None, a_tokens, b_tokens, autojunk=False)
+                if sm.real_quick_ratio() < threshold or sm.quick_ratio() < threshold:
+                    continue
+                ratio = sm.ratio()
+                if ratio >= threshold:
+                    found.append((a, b, ratio))
+        finished.add(a)
     return sorted(found, key=lambda t: -t[2])
 
 
