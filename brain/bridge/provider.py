@@ -182,10 +182,45 @@ def _brain_claude_config_dir() -> str | None:
 
         cfg = get_home() / "claude-config"
         if (cfg / ".brain-authed").is_file():
+            _ensure_brain_claude_settings(cfg)
             return str(cfg)
     except Exception:  # noqa: BLE001 — never let config isolation break a spawn
         return None
     return None
+
+
+# #544: the keys that stop the dedicated brain config dir from syncing the
+# user's claude.ai account skills, plugins and connectors into the brain's
+# spawns. The dedicated dir alone does not stop that sync; these settings do.
+_BRAIN_CLAUDE_ISOLATION_SETTINGS = {
+    "syncClaudeAiSkills": False,
+    "syncClaudeAiPlugins": False,
+    "disableClaudeAiConnectors": True,
+}
+
+
+def _ensure_brain_claude_settings(cfg: Path) -> None:
+    """Merge the #544 isolation keys into ``<cfg>/settings.json`` (fail-soft).
+
+    Existing keys are preserved; the file is only rewritten when a key is
+    missing or wrong. An unreadable/non-object settings file is left alone.
+    """
+    try:
+        from brain.health.json_io import read_json, write_json
+
+        path = cfg / "settings.json"
+        settings: dict = {}
+        if path.is_file():
+            loaded = read_json(path, default=dict, expect=dict)
+            if not isinstance(loaded, dict):
+                return
+            settings = dict(loaded)
+        if all(settings.get(k) == v for k, v in _BRAIN_CLAUDE_ISOLATION_SETTINGS.items()):
+            return
+        settings.update(_BRAIN_CLAUDE_ISOLATION_SETTINGS)
+        write_json(path, settings)
+    except Exception:  # noqa: BLE001 — never let settings isolation break a spawn
+        logger.debug("brain claude settings merge failed", exc_info=True)
 
 
 # #122: the claude CLI loads ``<cwd>/.claude/CLAUDE.md`` and every ancestor's ``CLAUDE.md`` as
