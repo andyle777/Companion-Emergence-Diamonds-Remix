@@ -359,6 +359,50 @@ export async function fetchPersonaFeed(persona: string): Promise<FeedEntry[]> {
   return data.entries;
 }
 
+/** One image entry returned by GET /images. */
+export interface GalleryImageEntry {
+  sha: string;
+  ext: string;
+  first_seen_ts: string;
+  first_8_chars: string;
+}
+
+/**
+ * Load the gallery index (#518). Routed through bridgeFetch with REPLAYABLE
+ * so a stale cached credential after a bridge restart gets the same
+ * reset-and-retry recovery as every other read, instead of failing until
+ * the panel remounts.
+ */
+export async function fetchGalleryImages(persona: string, limit = 50): Promise<GalleryImageEntry[]> {
+  const r = await bridgeFetch(
+    persona,
+    (creds) => fetch(`${creds.url}/images?limit=${limit}`, { headers: authOnlyHeaders(creds) }),
+    REPLAYABLE,
+  );
+  if (!r.ok) throw new Error(`/images ${r.status}`);
+  return (await r.json()) as GalleryImageEntry[];
+}
+
+/**
+ * Record an initiate banner's read/dismissed receipt (#518). A state
+ * setter (the same value written twice changes nothing), so REPLAYABLE:
+ * bridgeFetch's stale-credential reset+retry applies, where the old
+ * hand-built fetch silently swallowed a 401 from a restarted bridge and
+ * the receipt was lost.
+ */
+export async function sendInitiateState(persona: string, auditId: string, newState: string): Promise<void> {
+  await bridgeFetch(
+    persona,
+    (creds) =>
+      fetch(`${creds.url}/initiate/state`, {
+        method: "POST",
+        headers: authHeaders(creds),
+        body: JSON.stringify({ audit_id: auditId, new_state: newState }),
+      }),
+    REPLAYABLE,
+  );
+}
+
 export interface NewSessionResponse {
   session_id: string;
   persona: string;
