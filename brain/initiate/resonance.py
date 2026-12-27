@@ -62,7 +62,7 @@ class MemoryActivationBaseline:
         # WAL + busy_timeout — mirror MemoryStore/HebbianMatrix. This DB is
         # opened + written every heartbeat tick (~15 min) and can contend with
         # the bridge's MemoryStore writer; WAL removes the reader/writer lock.
-        if ":memory:" not in str(self._db_path):
+        if str(self._db_path) != ":memory:":  # #497: exact match, not substring
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute(f"PRAGMA busy_timeout = {int(dev_constants.SQLITE_STORE_BUSY_TIMEOUT_S * 1000)}")
         self._conn.execute(
