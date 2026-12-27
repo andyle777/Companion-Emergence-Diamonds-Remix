@@ -132,13 +132,42 @@ def _save_queue_unlocked(persona_dir: Path, items: list[dict[str, Any]]) -> None
 
 def _replace_queue_unlocked(persona_dir: Path, read: JsonRead, items: list[dict[str, Any]]) -> None:
     """Save ``items`` over the file ``read`` came from. If that file could not be read, its items are lost now that it is
-    replaced, and only now (#501): a read alone, or a save that fails, leaves them where they are."""
+    replaced, and only now (#501): a read alone, or a save that fails, leaves them where they are.
+
+    #929: a read that defaulted on an I/O error (the file exists but could not
+    be read for a moment) must NOT be replaced at all — the waiting items are
+    still in the file, so the save is refused and the caller retries later. A
+    genuinely corrupt file is quarantined first (its bytes kept aside), and
+    only then replaced."""
+    if read.outcome == "defaulted" and read.kind == "io":
+        log.warning(
+            "pass2_queue: the saved queue could not be read (I/O error); refusing to replace it, its items stay saved"
+        )
+        raise PermissionError("pass2_queue: queue file unreadable (I/O error); save refused so its items are not lost")
+    if read.outcome == "defaulted":
+        _quarantine_queue_unlocked(persona_dir)
     _save_queue_unlocked(persona_dir, items)
     if read.outcome == "defaulted":
         count_throttled(
             log, "pass2_queue:damaged_file", logging.WARNING,
             "pass2_queue: the saved queue could not be read and was replaced; its items are lost",
         )
+
+
+def _quarantine_queue_unlocked(persona_dir: Path) -> None:
+    """Keep a corrupt queue file's bytes aside before it is replaced (#929):
+    copied to ``pass2_queue.json.quarantine`` next to the queue. A failure to
+    copy is logged; the replacement still goes ahead (the loss is already
+    counted by the caller), but the common case keeps the evidence."""
+    path = _queue_path(persona_dir)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return
+    try:
+        path.with_name(path.name + ".quarantine").write_bytes(data)
+    except OSError:
+        log.warning("pass2_queue: could not quarantine the damaged queue file", exc_info=True)
 
 
 def enqueue(record: dict[str, Any], *, persona_dir: Path) -> None:
