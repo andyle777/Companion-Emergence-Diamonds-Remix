@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -323,6 +324,32 @@ def _replace_registered(entry: dict) -> None:
 _Mutation = Callable[[dict], tuple[Any, "Callable[[], None] | None"]]
 
 
+def _null_nonfinite(value: Any) -> int:
+    """Replace non-finite floats (NaN, ±Infinity) with None, in place; return how many.
+
+    The shared JSON encoder refuses non-finite numbers, so one bad value in
+    any entry made every vocabulary write fail — the twin merge of two
+    spellings was blocked identically on every repair run (#928). The value
+    is quarantined to null and the rest of the entry (and file) is preserved.
+    """
+    count = 0
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, float) and not math.isfinite(item):
+                value[key] = None
+                count += 1
+            else:
+                count += _null_nonfinite(item)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            if isinstance(item, float) and not math.isfinite(item):
+                value[index] = None
+                count += 1
+            else:
+                count += _null_nonfinite(item)
+    return count
+
+
 def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
     """Lock, re-read, mutate, write verified, then run the registry step. Returns (payload, ok); ok False = `cannot_write`.
 
@@ -345,6 +372,14 @@ def _transact(path: Path, mutate: _Mutation, action: str) -> tuple[Any, bool]:
             res = read_json_result(path, default=default_vocabulary, recover=Recovery.RAISE, validate=validate_schema)
             data = res.data
             payload, registry_step = mutate(data)
+            nulled = _null_nonfinite(data)
+            if nulled:
+                logger.warning(
+                    "vocabulary: %s of %s: %d non-finite number(s) written as null (#928)",
+                    action,
+                    path.name,
+                    nulled,
+                )
             if registry_step is not None:
                 if not write_json(path, data, backups=count, verify=True):
                     raise OSError("the write did not verify (the previous file was restored)")
