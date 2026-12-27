@@ -1119,7 +1119,10 @@ def test_snapshot_backoff_increments_anchor_stays(
     """A second failure increments failures but does NOT move first_failure_at."""
     sid = "sess_backoff_inc"
     ingest_turn(tmp_path, {"session_id": sid, "speaker": "Hana", "text": "hi"})
-    anchor = "2026-05-10T19:00:00+00:00"
+    # #1013: the anchor must be INSIDE the window for this rule — a failure
+    # after the window expired starts a new window instead (the old fixed
+    # 2026-05-10 anchor predated that fix and was months stale).
+    anchor = datetime.now(UTC).isoformat()
     write_backoff(tmp_path, sid, failures=1, first_failure_at=anchor)
 
     provider = _GarbageProvider()
