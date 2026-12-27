@@ -97,7 +97,7 @@ def read_behavioral_log(
     Corrupt lines are skipped silently via read_jsonl.
     Missing file returns empty list.
     """
-    entries = read_jsonl(path, recover=Recovery.RAISE)
+    entries = read_jsonl(path, recover=Recovery.RAISE, on_unloadable="skip")
     if since is None:
         return entries
     cutoff_iso = iso_utc(since)
