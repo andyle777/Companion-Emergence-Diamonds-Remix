@@ -74,10 +74,13 @@ def loads_json_object_ex(raw: str) -> tuple[dict, bool]:
         if fenced is not None:
             matched, text = fenced.group(0), fenced.group(1)
         else:
-            loose = _JSON_LOOSE.search(raw)
-            if loose is None:
+            # The string-aware scanner, not the greedy `\{.*\}`: a brace in the prose around the object
+            # (`Here is {the} answer: {...}`, a trailing `use } carefully`, a second object after the
+            # first) must not corrupt or swallow the one object that decodes (#489).
+            block = find_json_object_block(raw)
+            if block is None:
                 raise ValueError("no JSON object found in response") from None
-            matched, text = loose.group(1), loose.group(1)
+            matched, text = block, block
         data = _loads_whole(text)
         in_prose = bool(raw.replace(matched, "", 1).strip())
     if not isinstance(data, dict):
