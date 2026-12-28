@@ -300,7 +300,11 @@ def test_group_c_soul_review_rewrite_roundtrip(tmp_path: Path) -> None:
     recs = [{"memory_id": "m1", "status": "pending", "text": "caf\u00e9"}, {"memory_id": "m2", "status": "accepted"}]
     _save_soul_candidates(tmp_path, recs)
     raw = (tmp_path / "soul_candidates.jsonl").read_bytes()
-    assert raw.isascii() and _load_soul_candidates(tmp_path) == recs
+    # #516: the legacy "pending" status is normalised to "auto_pending" on
+    # load (and the next save writes it back) — the roundtrip is exact for
+    # current rows, and a legacy row comes back migrated, by design.
+    expected = [{"memory_id": "m1", "status": "auto_pending", "text": "café"}, {"memory_id": "m2", "status": "accepted"}]
+    assert raw.isascii() and _load_soul_candidates(tmp_path) == expected
     _save_soul_candidates(tmp_path, [])
     assert _load_soul_candidates(tmp_path) == []
     assert not [p for p in tmp_path.iterdir() if ".tmp" in p.name or p.name.endswith(".new")]
@@ -501,7 +505,7 @@ def test_group_c_health_cli_handlers(tmp_path: Path, monkeypatch, capsys) -> Non
     rows = [json.loads(line) for line in (pd / "heartbeats.log.jsonl").read_text().splitlines()]
     assert rows and "user_acknowledged" in rows[0]
     assert cli._health_show_handler(argparse.Namespace(persona="p")) == 0
-    (pd / "soul_candidates.jsonl").write_bytes(b'{"id": "abcdefghi", "text": "t", "label": "l"}\nnot json\n')
+    (pd / "soul_candidates.jsonl").write_bytes(b'{"memory_id": "abcdefghi", "text": "t", "label": "l"}\nnot json\n')
     assert cli._soul_candidates_handler(argparse.Namespace(persona="p", limit=None)) == 0
     assert "abcdefgh" in capsys.readouterr().out
     (pd / "soul_candidates.jsonl").unlink()
