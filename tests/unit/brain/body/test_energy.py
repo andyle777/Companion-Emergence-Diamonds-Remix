@@ -268,7 +268,7 @@ def test_the_mood_factor_uses_the_one_rule_below_the_baseline_only(monkeypatch):
 
 
 @pytest.mark.no_base_failure(reason="the base step has no read or feels_high call either; this pins that the mood factor adds none (A33)")
-@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
+@pytest.mark.reads_source(reason="parses the AST of the energy module's source for read and feels_high calls")
 def test_the_mood_factor_reads_the_gathered_sets_and_makes_no_read_or_feels_high_call():
     import ast
 
@@ -1106,7 +1106,7 @@ def test_missing_saved_values_give_the_plain_drain_and_the_step_then_writes_them
     assert result.feelings == {"joy": 9.0}
 
 
-@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
+@pytest.mark.reads_source(reason="reads the energy modules' source for change-log and shift reads")
 def test_no_energy_code_reads_the_change_log_or_the_shift_and_difference():
     import inspect
 
