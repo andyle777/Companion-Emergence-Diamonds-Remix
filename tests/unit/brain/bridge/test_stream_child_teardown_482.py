@@ -163,7 +163,7 @@ def test_a_child_that_exits_on_its_own_after_the_result_frame_is_just_reaped(chi
     assert spawned[0].returncode == 0
 
 
-@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
+@pytest.mark.reads_source(reason="parses the teardown source's AST for the one named grace value")
 def test_the_teardown_waits_are_one_named_value_not_literals():
     """Code review 3a: `child_exit_grace_seconds = 5.0` duplicated a hard-coded `reader.join(timeout=5)`. Every bound in the teardown
     (the wait for the child, the reader thread's join, the stderr drain's join) comes from the one tunable."""
