@@ -45,10 +45,14 @@ def test_skips_corrupt_lines_and_warns(tmp_path: Path, caplog) -> None:
     assert len(bad) == 1
     msg = bad[0].getMessage()
     assert "line 2" in msg
-    assert "{not valid" in msg
+    # #1037: the warning locates the line but never quotes its content.
+    assert "{not valid" not in msg
 
 
-def test_warning_includes_path_and_truncates_long_content(tmp_path: Path, caplog) -> None:
+def test_warning_includes_path_and_no_content(tmp_path: Path, caplog) -> None:
+    # #1037: was test_warning_includes_path_and_truncates_long_content — the
+    # 200-char content preview it pinned is the defect; the warning now
+    # carries the path and the reason only, however long the line is.
     caplog.set_level(logging.WARNING)
     p = tmp_path / "log.jsonl"
     long_corrupt = "{" + ("x" * 500)
@@ -56,8 +60,8 @@ def test_warning_includes_path_and_truncates_long_content(tmp_path: Path, caplog
     read_jsonl_skipping_corrupt(p)
     msg = next(r.getMessage() for r in caplog.records if "malformed jsonl line" in r.getMessage())
     assert str(p) in msg
-    assert "x" * 200 in msg  # 200-char preview
-    assert "x" * 500 not in msg  # truncated
+    assert "x" * 200 not in msg  # no preview at all
+    assert "x" * 500 not in msg
 
 
 # ---------------------------------------------------------------------------
