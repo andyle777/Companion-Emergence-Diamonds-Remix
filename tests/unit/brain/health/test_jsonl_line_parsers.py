@@ -50,10 +50,12 @@ def test_iter_jsonl_warning_texts(tmp_path: Path, caplog: pytest.LogCaptureFixtu
     with caplog.at_level(logging.WARNING):
         assert list(jio.iter_jsonl(path)) == [{"a": 1}]
     msgs = _messages(caplog)
+    # #1037: the texts no longer carry a `| content: ...` suffix — the line's
+    # content never reaches the log; path, line number and reason remain.
     assert msgs == [
-        f"skipping malformed jsonl line 2 in {path}: Expecting value: line 1 column 1 (char 0) | content: 'nope'",
-        f"skipping non-dict jsonl line 3 in {path} (value type=list) | content: '[1]'",
-        f"skipping malformed jsonl line 4 in {path}: invalid UTF-8 (surrogates not allowed) | content: '{{\"b\": \"caf�\"}}\\n'",
+        f"skipping malformed jsonl line 2 in {path}: Expecting value: line 1 column 1 (char 0)",
+        f"skipping non-dict jsonl line 3 in {path} (value type=list)",
+        f"skipping malformed jsonl line 4 in {path}: invalid UTF-8 (surrogates not allowed)",
     ]
 
 
