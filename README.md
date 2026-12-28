@@ -333,6 +333,8 @@ MIT. See [LICENCE](LICENSE). Use it, fork it, grow your own Kindled. The wall is
 
 ## Diamonds-Remix (this fork)
 
+**28 Dec maintenance:** the fork folded upstream revision `8cadd21a` into the tree, with the integration head `27c7ac6a`. The 189-issue campaign tally below is the dated triage snapshot, not a claim that the integrated tree or every upstream issue is newly verified.
+
 A fork of [hanamorix/companion-emergence](https://github.com/hanamorix/companion-emergence) (MIT — see `LICENSE`; all upstream credit intact above). The Diamonds-Remix campaign (27 Dec 2026) triaged all **189 open upstream issues** against the code at the fork point (`2f7562d0`): 70 were genuine defects, 22 were already fixed or not reproducible, 77 were feature requests, 8 were questions/docs, and 12 were platform-bound. Of the 70 genuine defects, **58 are fixed here** (including upstream's own draft fixes for #1025 and #999, mirrored from PRs #1028 and #1042), 4 are partially fixed, and 8 (the health/repair batch) are documented but not yet landed. Every fix was written test-first against the repo's own suite; the full triage table and per-fix evidence live in the campaign report.
 
 | Issue | Title | Status |
