@@ -2541,7 +2541,7 @@ def test_result_carries_the_rerank_timed_measurements() -> None:
     assert result.peak_growth_bytes == 4096.0
 
 
-@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
+@pytest.mark.reads_source(reason="parses the reranker source's AST for bare numeric literals")
 def test_ac11_normalize_against_anchors_has_no_bare_numeric_literal() -> None:
     """AC11 (mechanical, AST-level): the mechanism function contains NO
     numeric literal at all — `k` is derived from the named `P` / `K_MIN` /
@@ -2673,6 +2673,7 @@ def _rerank_call_sites(root=None) -> dict[tuple[str, str], int]:
     return found
 
 
+@pytest.mark.reads_source(reason="walks the AST of all of brain/ for the rerank call sites")
 def test_the_rerank_call_sites_are_exactly_the_audited_set() -> None:
     found = _rerank_call_sites()
     assert found == _RERANK_CALL_SITES, (
