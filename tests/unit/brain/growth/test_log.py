@@ -124,14 +124,16 @@ def test_read_growth_log_skips_corrupt_lines(tmp_path: Path, caplog) -> None:
     assert len(events) == 2
     assert {e.name for e in events} == {"good", "also_good"}
 
-    # Hardening: warning includes line number + content preview so a forensic
-    # grep of the logs can find and quarantine the bad line.
+    # #1037: the warning includes the line number and the parse reason, never
+    # the line's content — these logs hold private text, and the database path
+    # already keeps damaged text out of logs (#940/#428). (This test once
+    # pinned a content preview; #1037 removed it deliberately.)
     # The warning is emitted by json_io.iter_jsonl (shared module).
     bad_warnings = [r for r in caplog.records if "malformed jsonl line" in r.message]
     assert len(bad_warnings) == 1
     msg = bad_warnings[0].getMessage()
     assert "line 2" in msg  # corrupt line is the 2nd line in the file
-    assert "{not valid json" in msg  # content preview present
+    assert "{not valid json" not in msg  # content is never quoted (#1037)
 
 
 def test_read_growth_log_round_trips_all_fields(tmp_path: Path) -> None:
