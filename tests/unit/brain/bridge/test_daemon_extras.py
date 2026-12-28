@@ -1727,7 +1727,7 @@ def test_cmd_start_refusal_wording_is_byte_identical(tmp_path: Path, monkeypatch
         daemon.release_lock(persona_dir, held_fd)
 
 
-@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
+@pytest.mark.reads_source(reason="reads the module source for platform-gated fcntl and msvcrt imports")
 def test_c14_fcntl_and_msvcrt_imports_are_platform_gated() -> None:
     """C14 (lock part): no Linux/POSIX-only or Windows-only mechanism is
     reachable on the required path regardless of platform — `fcntl` must
