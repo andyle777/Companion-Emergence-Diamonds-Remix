@@ -522,14 +522,15 @@ class _StreamingProxy:
             elif isinstance(ev, StreamDone):
                 joined = "".join(chunks)
                 if ev.content and ev.content != joined:
-                    if not joined:
-                        # No per-token deltas arrived (result-frame-only path
-                        # or EOF assistant-snapshot fallback). Queue the
-                        # content so the WS still emits at least one
-                        # reply_chunk frame — otherwise the chat bubble
-                        # renders empty until reopen. Bug surfaced in
+                    if not joined.strip():
+                        # No per-token deltas with text arrived (result-frame-only
+                        # path, EOF assistant-snapshot fallback, or pieces that
+                        # held no visible text — upstream #1040: a line break
+                        # alone is no reply). Queue the content so the WS still
+                        # emits at least one reply_chunk frame — otherwise the
+                        # chat bubble renders empty until reopen. Bug surfaced in
                         # v0.0.15-alpha.2; fix landed v0.0.16.1.
-                        chunks = [ev.content]
+                        chunks.append(ev.content)
                         if not suppress:
                             self._loop.call_soon_threadsafe(self._q.put_nowait, ev.content)
                     elif ev.content.startswith(joined):
