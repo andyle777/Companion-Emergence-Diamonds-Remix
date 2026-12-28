@@ -1249,7 +1249,7 @@ def test_c39_prune_keeps_a_session_opened_during_the_idle_window(tmp_path, monke
         reset_registry()
 
 
-@pytest.mark.source_inspecting  # #882: inspects brain source text; cannot pass in the mutmut copy
+@pytest.mark.reads_source(reason="reads the supervisor module's source for the prune-age anchor")
 def test_c39_prune_age_is_the_last_message_anchor_not_the_lull():
     src = inspect.getsource(supervisor._build_gated_jobs)
     assert "cli_throttle.time_since_last_message()" in src
